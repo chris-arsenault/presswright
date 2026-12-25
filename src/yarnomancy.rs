@@ -202,6 +202,233 @@ pub async fn push(
     Ok(b)
 }
 
+fn project_page_parts(page: &V) -> (Vec<V>, Vec<V>, Vec<V>, Vec<String>) {
+    let mut parts: Vec<V> = Vec::new();
+    let mut notes: Vec<V> = Vec::new();
+    let mut slots: Vec<V> = Vec::new();
+    let mut art: Vec<String> = Vec::new();
+    let page_candidates = collect_candidates(&page["candidates"]);
+    if let Some(cover) = page["cover"].as_str().filter(|s| !s.is_empty()) {
+        art.push(cover.to_string());
+        let mut lead = json!({"id": "lead", "asset": cover, "role": "opener"});
+        if !page_candidates.is_empty() {
+            lead["candidates"] = json!(&page_candidates);
+        }
+        copy_slot_metadata(&mut lead, page);
+        slots.push(lead);
+    }
+    art.extend(page_candidates);
+    for part in page["parts"].as_array().into_iter().flatten() {
+        let pkind = part["kind"].as_str().unwrap_or("");
+        if pkind == "annotation" {
+            let anchor = part["anchor"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| part["passage"].as_str().filter(|s| !s.is_empty()))
+                .or_else(|| part["id"].as_str())
+                .unwrap_or("");
+            let mut note_obj = json!({
+                "id": part["id"],
+                "text": part["body"],
+                "anchor": anchor,
+                "part_id": part["passage"],
+                "display": part["display"],
+                "category": part["category"]
+            });
+            if non_empty(&part["source_id"]) {
+                note_obj["source_id"] = part["source_id"].clone();
+            }
+            if part["references"].is_array() {
+                note_obj["references"] = part["references"].clone();
+            }
+            notes.push(note_obj);
+        } else if matches!(pkind, "image" | "panel")
+            && let Some(asset) = part["art"].as_str().filter(|s| !s.is_empty())
+        {
+            art.push(asset.to_string());
+            let role = part["treatment"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(if parts.is_empty() { "opener" } else { "inline" });
+            let prev_part_id = parts.last().and_then(|p| p["id"].as_str()).unwrap_or("");
+            let mut slot = json!({
+                "id": part["id"],
+                "asset": asset,
+                "role": role,
+                "caption": part["caption"].as_str().unwrap_or(""),
+                "part_id": prev_part_id
+            });
+            let cands = collect_candidates(&part["candidates"]);
+            if !cands.is_empty() {
+                slot["candidates"] = json!(cands);
+            }
+            if non_empty(&part["source_id"]) {
+                slot["source_id"] = part["source_id"].clone();
+            }
+            copy_media_metadata(&mut slot, part);
+            if role == "opener" && !slots.iter().any(|x| x["role"] == "opener") {
+                slots.insert(0, slot);
+            } else {
+                slots.push(slot);
+            }
+        } else if matches!(
+            pkind,
+            "paragraph"
+                | "heading"
+                | "line"
+                | "action"
+                | "briefing"
+                | "objective"
+                | "aftermath"
+                | "outcome"
+                | "transition"
+        ) && part["body"].as_str().is_some_and(|b| !b.is_empty())
+        {
+            let mut part_obj = json!({
+                "id": part["id"],
+                "body": part["body"],
+                "page_id": page["id"],
+                "kind": pkind,
+                "source_part": part
+            });
+            if non_empty(&part["source_id"]) {
+                part_obj["source_id"] = part["source_id"].clone();
+            }
+            if part["references"].is_array() {
+                part_obj["references"] = part["references"].clone();
+            }
+            copy_media_metadata(&mut part_obj, part);
+            parts.push(part_obj);
+        }
+    }
+    let mut seen_art = HashSet::new();
+    for part in page["parts"].as_array().into_iter().flatten() {
+        for cand in part["candidates"].as_array().into_iter().flatten() {
+            if let Some(c) = cand.as_str().filter(|s| !s.is_empty()) {
+                art.push(c.to_string());
+            }
+        }
+    }
+    art.retain(|a| seen_art.insert(a.clone()));
+    (parts, notes, slots, art)
+}
+
+fn project_place(
+    place: &V,
+    pages: &HashMap<&str, &V>,
+    places: &HashMap<&str, &V>,
+) -> Option<(String, V)> {
+    let oid = place["id"].as_str()?;
+    let page_id = place["page"].as_str()?;
+    let page = *pages.get(page_id)?;
+    let kind = page["kind"].as_str().unwrap_or("");
+    if page["removed"] == true || matches!(kind, "Arc" | "Thread" | "Event" | "Experience") {
+        return None;
+    }
+    let (parts, notes, slots, art) = project_page_parts(page);
+    if parts.is_empty() && slots.is_empty() {
+        return None;
+    }
+    let parent_title = place["parent"]
+        .as_str()
+        .and_then(|pid| places.get(pid))
+        .and_then(|p| p["page"].as_str())
+        .and_then(|pid| pages.get(pid))
+        .and_then(|p| p["title"].as_str())
+        .unwrap_or("");
+    let title = page["title"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| (!parent_title.is_empty()).then_some(parent_title))
+        .unwrap_or(kind);
+    let heading = page["heading"]
+        .as_str()
+        .or_else(|| page["fields"]["heading"].as_str())
+        .filter(|s| !s.is_empty() && *s != title);
+    let mut index_terms: Vec<V> = vec![json!(title)];
+    for list_key in ["aliases", "tags"] {
+        for item in page[list_key].as_array().into_iter().flatten() {
+            if let Some(s) = item.as_str().filter(|s| !s.is_empty()) {
+                index_terms.push(json!(s));
+            }
+        }
+    }
+    let mut doc_obj = json!({
+        "id": oid,
+        "placement_id": oid,
+        "page_id": page["id"],
+        "group": parent_title,
+        "group_id": place["parent"].as_str().unwrap_or(""),
+        "title": title,
+        "kind": kind,
+        "structure": page["fields"]["structure"].as_str().unwrap_or("work"),
+        "form": page["fields"]["form"].as_str().unwrap_or("prose"),
+        "parts": parts,
+        "notes": notes,
+        "slots": slots,
+        "art": art,
+        "indexTerms": index_terms
+    });
+    if let Some(h) = heading {
+        doc_obj["heading"] = json!(h);
+    }
+    if page["lineage"].is_array() {
+        doc_obj["lineage"] = page["lineage"].clone();
+    }
+    if non_empty(&page["source_id"]) {
+        doc_obj["source_id"] = page["source_id"].clone();
+    } else if non_empty(&place["source_id"]) {
+        doc_obj["source_id"] = place["source_id"].clone();
+    }
+    if page["references"].is_array() {
+        doc_obj["references"] = page["references"].clone();
+    }
+    copy_media_metadata(&mut doc_obj, page);
+    Some((oid.to_string(), doc_obj))
+}
+
+fn resolve_volumes(book: &V, e: &V, docs_val: &V, ordered_ids: &[String]) -> (V, V) {
+    let Some(vols) = book["volumes"].as_array() else {
+        return (json!([ordered_ids]), json!([e["title"]]));
+    };
+    if vols.is_empty()
+        || !vols
+            .iter()
+            .all(|v| v["order"].is_array() && v["title"].is_string())
+    {
+        return (json!([ordered_ids]), json!([e["title"]]));
+    }
+    let mut vo: Vec<Vec<V>> = vec![];
+    let mut vt: Vec<V> = vec![];
+    let mut assigned: HashSet<&str> = HashSet::new();
+    for v in vols {
+        let list: Vec<V> = v["order"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|x| {
+                x.as_str()
+                    .is_some_and(|id| docs_val.get(id).is_some() && assigned.insert(id))
+            })
+            .cloned()
+            .collect();
+        if !list.is_empty() {
+            vo.push(list);
+            vt.push(v["title"].clone());
+        }
+    }
+    if let Some(last) = vo.last_mut() {
+        for doc_id in ordered_ids {
+            if !assigned.contains(doc_id.as_str()) {
+                last.push(json!(doc_id));
+            }
+        }
+        (json!(vo), json!(vt))
+    } else {
+        (json!([ordered_ids]), json!([e["title"]]))
+    }
+}
+
 pub fn package(response: &V) -> Res {
     let e = &response["edition"];
     let book = &response["book"];
@@ -226,232 +453,16 @@ pub fn package(response: &V) -> Res {
     let mut docs = serde_json::Map::new();
     let mut ordered_ids = Vec::new();
     for place in order {
-        let Some(oid) = place["id"].as_str() else {
-            continue;
-        };
-        let Some(page_id) = place["page"].as_str() else {
-            continue;
-        };
-        let Some(page) = pages.get(page_id) else {
-            continue;
-        };
-        let kind = page["kind"].as_str().unwrap_or("");
-        if page["removed"] == true || matches!(kind, "Arc" | "Thread" | "Event" | "Experience") {
-            continue;
+        if let Some((oid, doc_obj)) = project_place(place, &pages, &places) {
+            ordered_ids.push(oid.clone());
+            docs.insert(oid, doc_obj);
         }
-        let parent_title = place["parent"]
-            .as_str()
-            .and_then(|pid| places.get(pid))
-            .and_then(|p| p["page"].as_str())
-            .and_then(|pid| pages.get(pid))
-            .and_then(|p| p["title"].as_str())
-            .unwrap_or("");
-        let mut parts: Vec<V> = Vec::new();
-        let mut notes: Vec<V> = Vec::new();
-        let mut slots: Vec<V> = Vec::new();
-        let mut art: Vec<String> = Vec::new();
-        let page_candidates = collect_candidates(&page["candidates"]);
-        if let Some(cover) = page["cover"].as_str().filter(|s| !s.is_empty()) {
-            art.push(cover.to_string());
-            let mut lead = json!({"id": "lead", "asset": cover, "role": "opener"});
-            if !page_candidates.is_empty() {
-                lead["candidates"] = json!(&page_candidates);
-            }
-            copy_slot_metadata(&mut lead, page);
-            slots.push(lead);
-        }
-        art.extend(page_candidates);
-        for part in page["parts"].as_array().into_iter().flatten() {
-            let pkind = part["kind"].as_str().unwrap_or("");
-            if pkind == "annotation" {
-                let anchor = part["anchor"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| part["passage"].as_str().filter(|s| !s.is_empty()))
-                    .or_else(|| part["id"].as_str())
-                    .unwrap_or("");
-                let mut note_obj = json!({
-                    "id": part["id"],
-                    "text": part["body"],
-                    "anchor": anchor,
-                    "part_id": part["passage"],
-                    "display": part["display"],
-                    "category": part["category"]
-                });
-                if non_empty(&part["source_id"]) {
-                    note_obj["source_id"] = part["source_id"].clone();
-                }
-                if part["references"].is_array() {
-                    note_obj["references"] = part["references"].clone();
-                }
-                notes.push(note_obj);
-            } else if matches!(pkind, "image" | "panel")
-                && let Some(asset) = part["art"].as_str().filter(|s| !s.is_empty())
-            {
-                art.push(asset.to_string());
-                let role = part["treatment"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(if parts.is_empty() { "opener" } else { "inline" });
-                let prev_part_id = parts.last().and_then(|p| p["id"].as_str()).unwrap_or("");
-                let mut slot = json!({
-                    "id": part["id"],
-                    "asset": asset,
-                    "role": role,
-                    "caption": part["caption"].as_str().unwrap_or(""),
-                    "part_id": prev_part_id
-                });
-                let cands = collect_candidates(&part["candidates"]);
-                if !cands.is_empty() {
-                    slot["candidates"] = json!(cands);
-                }
-                if non_empty(&part["source_id"]) {
-                    slot["source_id"] = part["source_id"].clone();
-                }
-                copy_media_metadata(&mut slot, part);
-                if role == "opener" && !slots.iter().any(|x| x["role"] == "opener") {
-                    slots.insert(0, slot);
-                } else {
-                    slots.push(slot);
-                }
-            } else if matches!(
-                pkind,
-                "paragraph"
-                    | "heading"
-                    | "line"
-                    | "action"
-                    | "briefing"
-                    | "objective"
-                    | "aftermath"
-                    | "outcome"
-                    | "transition"
-            ) && part["body"].as_str().is_some_and(|b| !b.is_empty())
-            {
-                let mut part_obj = json!({
-                    "id": part["id"],
-                    "body": part["body"],
-                    "page_id": page["id"],
-                    "kind": pkind,
-                    "source_part": part
-                });
-                if non_empty(&part["source_id"]) {
-                    part_obj["source_id"] = part["source_id"].clone();
-                }
-                if part["references"].is_array() {
-                    part_obj["references"] = part["references"].clone();
-                }
-                copy_media_metadata(&mut part_obj, part);
-                parts.push(part_obj);
-            }
-        }
-        if parts.is_empty() && slots.is_empty() {
-            continue;
-        }
-        let mut seen_art = HashSet::new();
-        for part in page["parts"].as_array().into_iter().flatten() {
-            for cand in part["candidates"].as_array().into_iter().flatten() {
-                if let Some(c) = cand.as_str().filter(|s| !s.is_empty()) {
-                    art.push(c.to_string());
-                }
-            }
-        }
-        art.retain(|a| seen_art.insert(a.clone()));
-        let title = page["title"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .or_else(|| (!parent_title.is_empty()).then_some(parent_title))
-            .unwrap_or(kind);
-        let heading = page["heading"]
-            .as_str()
-            .or_else(|| page["fields"]["heading"].as_str())
-            .filter(|s| !s.is_empty() && *s != title);
-        let group_id = place["parent"].as_str().unwrap_or("");
-        let structure = page["fields"]["structure"].as_str().unwrap_or("work");
-        let form = page["fields"]["form"].as_str().unwrap_or("prose");
-        let mut index_terms: Vec<V> = vec![json!(title)];
-        for list_key in ["aliases", "tags"] {
-            for item in page[list_key].as_array().into_iter().flatten() {
-                if let Some(s) = item.as_str().filter(|s| !s.is_empty()) {
-                    index_terms.push(json!(s));
-                }
-            }
-        }
-        ordered_ids.push(oid.to_string());
-        let mut doc_obj = json!({
-            "id": oid,
-            "placement_id": oid,
-            "page_id": page["id"],
-            "group": parent_title,
-            "group_id": group_id,
-            "title": title,
-            "kind": kind,
-            "structure": structure,
-            "form": form,
-            "parts": parts,
-            "notes": notes,
-            "slots": slots,
-            "art": art,
-            "indexTerms": index_terms
-        });
-        if let Some(h) = heading {
-            doc_obj["heading"] = json!(h);
-        }
-        if page["lineage"].is_array() {
-            doc_obj["lineage"] = page["lineage"].clone();
-        }
-        if non_empty(&page["source_id"]) {
-            doc_obj["source_id"] = page["source_id"].clone();
-        } else if non_empty(&place["source_id"]) {
-            doc_obj["source_id"] = place["source_id"].clone();
-        }
-        if page["references"].is_array() {
-            doc_obj["references"] = page["references"].clone();
-        }
-        copy_media_metadata(&mut doc_obj, page);
-        docs.insert(oid.to_string(), doc_obj);
     }
     let docs_val = V::Object(docs);
     let stamp_input = serde_json::to_vec(&json!([e["id"], e["head"], docs_val, ordered_ids]))
         .map_err(|err| err.to_string())?;
     let stamp = hex(&Sha256::digest(&stamp_input));
-    let (orders, volumes) = if let Some(vols) = book["volumes"].as_array()
-        && !vols.is_empty()
-        && vols
-            .iter()
-            .all(|v| v["order"].is_array() && v["title"].is_string())
-    {
-        let mut vo: Vec<Vec<V>> = vec![];
-        let mut vt: Vec<V> = vec![];
-        let mut assigned: HashSet<&str> = HashSet::new();
-        for v in vols {
-            let list: Vec<V> = v["order"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|x| {
-                    x.as_str()
-                        .is_some_and(|id| docs_val.get(id).is_some() && assigned.insert(id))
-                })
-                .cloned()
-                .collect();
-            if !list.is_empty() {
-                vo.push(list);
-                vt.push(v["title"].clone());
-            }
-        }
-        if let Some(last) = vo.last_mut() {
-            for doc_id in &ordered_ids {
-                if !assigned.contains(doc_id.as_str()) {
-                    last.push(json!(doc_id));
-                }
-            }
-            (json!(vo), json!(vt))
-        } else {
-            (json!([ordered_ids]), json!([e["title"]]))
-        }
-    } else {
-        (json!([ordered_ids]), json!([e["title"]]))
-    };
+    let (orders, volumes) = resolve_volumes(book, e, &docs_val, &ordered_ids);
     Ok(json!({
         "edition": e["id"],
         "head": e["head"],

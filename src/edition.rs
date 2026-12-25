@@ -10,13 +10,7 @@ fn json_sha(v: &V) -> String {
     hex(&Sha256::digest(&bytes))
 }
 
-pub fn apply(s: &mut V, docs: &V, a: &V) -> Result<(), String> {
-    let prior = s.clone();
-    for p in ["settings", "templates"] {
-        if a[p].is_object() {
-            merge(&mut s[p], &a[p]);
-        }
-    }
+fn apply_orders_and_changes(s: &mut V, docs: &V, a: &V) -> Result<(), String> {
     if let Some(orders) = a.get("orders") {
         let volumes = orders.as_array().ok_or("Supply volume orders")?;
         let mut seen = HashSet::new();
@@ -47,51 +41,66 @@ pub fn apply(s: &mut V, docs: &V, a: &V) -> Result<(), String> {
         return Err("Name every volume".into());
     }
     for c in a["changes"].as_array().into_iter().flatten() {
-        let d = key(c, "id")?;
-        if docs.get(d).is_none() {
-            return Err("Unknown document".into());
+        apply_single_change(s, docs, c)?;
+    }
+    Ok(())
+}
+
+fn apply_single_change(s: &mut V, docs: &V, c: &V) -> Result<(), String> {
+    let d = key(c, "id")?;
+    if docs.get(d).is_none() {
+        return Err("Unknown document".into());
+    }
+    if s["design"][d]["locked"] == true && c["patch"]["locked"] != false {
+        return Err("Unlock before editing".into());
+    }
+    if c["patch"].is_object() {
+        if s["design"][d]["review"] == "Approved"
+            && c["patch"].get("review").is_none()
+            && c["patch"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .any(|k| k != "locked")
+        {
+            s["design"][d]["review"] = json!("Draft");
         }
-        if s["design"][d]["locked"] == true && c["patch"]["locked"] != false {
-            return Err("Unlock before editing".into());
-        }
-        if c["patch"].is_object() {
-            if s["design"][d]["review"] == "Approved"
-                && c["patch"].get("review").is_none()
-                && c["patch"]
-                    .as_object()
-                    .unwrap()
-                    .keys()
-                    .any(|k| k != "locked")
-            {
-                s["design"][d]["review"] = json!("Draft");
-            }
-            merge(&mut s["design"][d], &c["patch"]);
-        }
-        if let Some(to) = c.get("before") {
-            let orders = s["orders"].as_array_mut().unwrap();
-            let from = orders
-                .iter()
-                .position(|l| l.as_array().unwrap().iter().any(|x| x == d))
-                .ok_or("Unknown document")?;
-            let dest = c["volume"].as_u64().map(|i| i as usize).unwrap_or(from);
-            orders[from].as_array_mut().unwrap().retain(|x| x != d);
-            let list = orders
-                .get_mut(dest)
-                .and_then(V::as_array_mut)
-                .ok_or("Invalid volume")?;
-            let pos = if to.is_null() {
-                list.len()
-            } else {
-                list.iter()
-                    .position(|x| x == to)
-                    .ok_or("Invalid insertion point")?
-            };
-            list.insert(pos, json!(d));
-            if orders[from].as_array().unwrap().is_empty() {
-                return Err("Empty volume".into());
-            }
+        merge(&mut s["design"][d], &c["patch"]);
+    }
+    if let Some(to) = c.get("before") {
+        let orders = s["orders"].as_array_mut().unwrap();
+        let from = orders
+            .iter()
+            .position(|l| l.as_array().unwrap().iter().any(|x| x == d))
+            .ok_or("Unknown document")?;
+        let dest = c["volume"].as_u64().map(|i| i as usize).unwrap_or(from);
+        orders[from].as_array_mut().unwrap().retain(|x| x != d);
+        let list = orders
+            .get_mut(dest)
+            .and_then(V::as_array_mut)
+            .ok_or("Invalid volume")?;
+        let pos = if to.is_null() {
+            list.len()
+        } else {
+            list.iter()
+                .position(|x| x == to)
+                .ok_or("Invalid insertion point")?
+        };
+        list.insert(pos, json!(d));
+        if orders[from].as_array().unwrap().is_empty() {
+            return Err("Empty volume".into());
         }
     }
+    Ok(())
+}
+
+fn validate_insert_after(s: &V, docs: &V) -> Result<(), String> {
+    let flow = |doc_id: &str| {
+        s["design"][doc_id]["structure"]
+            .as_str()
+            .or(docs[doc_id]["structure"].as_str())
+            == Some("flow")
+    };
     for list in s["orders"].as_array().unwrap() {
         for d in list.as_array().unwrap() {
             let k = d.as_str().unwrap();
@@ -100,12 +109,6 @@ pub fn apply(s: &mut V, docs: &V, a: &V) -> Result<(), String> {
                 continue;
             }
             let parent = key(at, "document")?;
-            let flow = |doc_id: &str| {
-                s["design"][doc_id]["structure"]
-                    .as_str()
-                    .or(docs[doc_id]["structure"].as_str())
-                    == Some("flow")
-            };
             if flow(k)
                 || !flow(parent)
                 || !list.as_array().unwrap().contains(&at["document"])
@@ -117,89 +120,201 @@ pub fn apply(s: &mut V, docs: &V, a: &V) -> Result<(), String> {
             }
         }
     }
-    for (doc_id, d) in docs.as_object().unwrap() {
-        let resolved = |state: &V| {
-            let mut effective = json!({
-                "w": 504, "h": 684, "margin": 49, "gutter": 0,
-                "size": 11.8, "leading": 1.5, "bleed": 9
-            });
-            let design = &state["design"][doc_id];
-            let group = d["group_id"].as_str().or(d["group"].as_str()).unwrap_or("");
-            let volume = state["orders"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .position(|l| l.as_array().unwrap().iter().any(|k| k == doc_id))
-                .unwrap_or(0)
-                .to_string();
-            for item in [
-                &state["settings"],
-                &state["settings"]["volumeStyles"][&volume],
-                &state["settings"]["sectionStyles"][group],
-                &state["templates"][d["kind"].as_str().unwrap()],
-                &state["templates"][design["template"].as_str().unwrap_or("")],
-                design,
-            ] {
-                for (k, v) in item.as_object().into_iter().flatten() {
-                    if !matches!(
-                        k.as_str(),
-                        "volumeStyles"
-                            | "sectionStyles"
-                            | "covers"
-                            | "profiles"
-                            | "stock"
-                            | "profile"
-                            | "cropMarks"
-                            | "bleedEdges"
-                            | "binding"
-                            | "bindingLoss"
-                            | "strictPpi"
-                            | "fontRights"
-                            | "safe"
-                            | "minRule"
-                            | "illustrations"
-                            | "signature"
-                            | "index"
-                            | "contents"
-                            | "ppi"
-                            | "ppiBySlot"
-                            | "inkLimit"
-                            | "blackText"
-                            | "synonyms"
-                            | "paragraphStyles"
-                    ) {
-                        effective[k] = v.clone();
-                    }
-                }
+    Ok(())
+}
+
+fn resolve_effective(state: &V, doc_id: &str, d: &V) -> V {
+    let mut effective = json!({
+        "w": 504, "h": 684, "margin": 49, "gutter": 0,
+        "size": 11.8, "leading": 1.5, "bleed": 9
+    });
+    let design = &state["design"][doc_id];
+    let group = d["group_id"].as_str().or(d["group"].as_str()).unwrap_or("");
+    let volume = state["orders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|l| l.as_array().unwrap().iter().any(|k| k == doc_id))
+        .unwrap_or(0)
+        .to_string();
+    for item in [
+        &state["settings"],
+        &state["settings"]["volumeStyles"][&volume],
+        &state["settings"]["sectionStyles"][group],
+        &state["templates"][d["kind"].as_str().unwrap()],
+        &state["templates"][design["template"].as_str().unwrap_or("")],
+        design,
+    ] {
+        for (k, v) in item.as_object().into_iter().flatten() {
+            if !matches!(
+                k.as_str(),
+                "volumeStyles"
+                    | "sectionStyles"
+                    | "covers"
+                    | "profiles"
+                    | "stock"
+                    | "profile"
+                    | "cropMarks"
+                    | "bleedEdges"
+                    | "binding"
+                    | "bindingLoss"
+                    | "strictPpi"
+                    | "fontRights"
+                    | "safe"
+                    | "minRule"
+                    | "illustrations"
+                    | "signature"
+                    | "index"
+                    | "contents"
+                    | "ppi"
+                    | "ppiBySlot"
+                    | "inkLimit"
+                    | "blackText"
+                    | "synonyms"
+                    | "paragraphStyles"
+            ) {
+                effective[k] = v.clone();
             }
-            // Only track paragraphStyles actually referenced by this document.
-            let mut used_styles = serde_json::Map::new();
-            let referenced = design["parts"]
-                .as_object()
+        }
+    }
+    let mut used_styles = serde_json::Map::new();
+    let referenced = design["parts"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(_, p)| p["style"].as_str())
+        .chain(
+            d["parts"]
+                .as_array()
                 .into_iter()
                 .flatten()
-                .filter_map(|(_, p)| p["style"].as_str())
-                .chain(
-                    d["parts"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|p| p["style"].as_str()),
-                );
-            for style_name in referenced {
-                if let Some(def) = state["settings"]["paragraphStyles"].get(style_name) {
-                    used_styles.insert(style_name.to_string(), def.clone());
-                }
+                .filter_map(|p| p["style"].as_str()),
+        );
+    for style_name in referenced {
+        if let Some(def) = state["settings"]["paragraphStyles"].get(style_name) {
+            used_styles.insert(style_name.to_string(), def.clone());
+        }
+    }
+    if !used_styles.is_empty() {
+        effective["usedParagraphStyles"] = V::Object(used_styles);
+    }
+    effective
+}
+
+fn validate_doc_design(doc_id: &str, d: &V, effective: &V, range: &V) -> Result<(), String> {
+    for frame in effective["placements"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(_, v)| v)
+    {
+        if let Some(path) = frame.get("contour")
+            && path.as_array().is_none_or(|points| {
+                !(3..=512).contains(&points.len())
+                    || points.iter().any(|p| {
+                        p.as_array().is_none_or(|xy| {
+                            xy.len() != 2
+                                || xy
+                                    .iter()
+                                    .any(|v| v.as_f64().is_none_or(|n| !(0.0..=1.0).contains(&n)))
+                        })
+                    })
+            })
+        {
+            return Err("A frame contour requires normalized x,y point pairs".into());
+        }
+    }
+    if !range.is_null() {
+        let parts = d["parts"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let valid = range
+            .as_array()
+            .filter(|arr| arr.len() == 2)
+            .and_then(|arr| {
+                let start_id = arr[0].as_str()?;
+                let end_id = arr[1].as_str()?;
+                let start_idx = parts
+                    .iter()
+                    .position(|p| p["id"].as_str() == Some(start_id))?;
+                let end_idx = parts
+                    .iter()
+                    .position(|p| p["id"].as_str() == Some(end_id))?;
+                (start_idx <= end_idx).then_some(())
+            });
+        if valid.is_none() {
+            return Err(format!(
+                "Invalid partRange for {doc_id}: expected [start_id, end_id] passage IDs in order"
+            ));
+        }
+    }
+    let num = |k: &str| effective[k].as_f64().unwrap_or(-1.);
+    if !(230.0..=3000.).contains(&num("w"))
+        || !(300.0..=3000.).contains(&num("h"))
+        || num("margin") < 10.
+        || num("gutter") < 0.
+        || num("w") - 2. * num("margin") - num("gutter") <= 110.
+        || num("h") - 2. * num("margin") < 100.
+        || !(6.0..=42.).contains(&num("size"))
+        || !(1.0..=4.).contains(&num("leading"))
+        || num("size") * num("leading") >= num("h") / 3.
+        || !(0.0..=100.).contains(&num("bleed"))
+    {
+        return Err(format!("Invalid geometry for {doc_id}"));
+    }
+    Ok(())
+}
+
+fn record_approvals(s: &mut V, docs: &V, a: &V) -> Result<(), String> {
+    for change in a["changes"].as_array().into_iter().flatten() {
+        if change["patch"]["review"] != "Approved" {
+            continue;
+        }
+        let k = key(change, "id")?;
+        if s["approvals"][k].is_object() {
+            let prev = s["approvals"][k].clone();
+            if !s["approvalHistory"].is_object() {
+                s["approvalHistory"] = json!({});
             }
-            if !used_styles.is_empty() {
-                effective["usedParagraphStyles"] = V::Object(used_styles);
+            if !s["approvalHistory"][k].is_array() {
+                s["approvalHistory"][k] = json!([]);
             }
-            effective
-        };
-        let effective = resolved(s);
+            if let Some(hist) = s["approvalHistory"][k].as_array_mut() {
+                hist.insert(0, prev);
+                hist.truncate(MAX_APPROVAL_HISTORY);
+            }
+        }
+        let source_sha = a["sourceSha"]
+            .as_str()
+            .or_else(|| docs[k]["sha"].as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| json_sha(&docs[k]));
+        let design_hash = json_sha(&s["design"][k]);
+        s["approvals"][k] = json!({
+            "revision": s["revision"].as_u64().unwrap_or(0) + 1,
+            "author": a["author"],
+            "scope": "occurrence",
+            "design": s["design"][k],
+            "source": docs[k]["page_id"],
+            "sourceSha": source_sha,
+            "designHash": design_hash
+        });
+    }
+    Ok(())
+}
+
+pub fn apply(s: &mut V, docs: &V, a: &V) -> Result<(), String> {
+    let prior = s.clone();
+    for p in ["settings", "templates"] {
+        if a[p].is_object() {
+            merge(&mut s[p], &a[p]);
+        }
+    }
+    apply_orders_and_changes(s, docs, a)?;
+    validate_insert_after(s, docs)?;
+    for (doc_id, d) in docs.as_object().unwrap() {
+        let effective = resolve_effective(s, doc_id, d);
         let was_locked = prior["design"][doc_id]["locked"] == true;
         let approved = prior["design"][doc_id]["review"] == "Approved";
-        if (was_locked || approved) && effective != resolved(&prior) {
+        if (was_locked || approved) && effective != resolve_effective(&prior, doc_id, d) {
             if was_locked && s["design"][doc_id]["locked"] == true {
                 return Err(format!("Shared changes would modify locked work {doc_id}"));
             }
@@ -213,99 +328,9 @@ pub fn apply(s: &mut V, docs: &V, a: &V) -> Result<(), String> {
                 s["design"][doc_id]["review"] = json!("Draft");
             }
         }
-        for frame in effective["placements"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .map(|(_, v)| v)
-        {
-            if let Some(path) = frame.get("contour")
-                && path.as_array().is_none_or(|points| {
-                    !(3..=512).contains(&points.len())
-                        || points.iter().any(|p| {
-                            p.as_array().is_none_or(|xy| {
-                                xy.len() != 2
-                                    || xy.iter().any(|v| {
-                                        v.as_f64().is_none_or(|n| !(0.0..=1.0).contains(&n))
-                                    })
-                            })
-                        })
-                })
-            {
-                return Err("A frame contour requires normalized x,y point pairs".into());
-            }
-        }
-        let range = &s["design"][doc_id]["partRange"];
-        if !range.is_null() {
-            let parts = d["parts"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-            let valid = range
-                .as_array()
-                .filter(|arr| arr.len() == 2)
-                .and_then(|arr| {
-                    let start_id = arr[0].as_str()?;
-                    let end_id = arr[1].as_str()?;
-                    let start_idx = parts
-                        .iter()
-                        .position(|p| p["id"].as_str() == Some(start_id))?;
-                    let end_idx = parts
-                        .iter()
-                        .position(|p| p["id"].as_str() == Some(end_id))?;
-                    (start_idx <= end_idx).then_some(())
-                });
-            if valid.is_none() {
-                return Err(format!(
-                    "Invalid partRange for {doc_id}: expected [start_id, end_id] passage IDs in order"
-                ));
-            }
-        }
-        let num = |k: &str| effective[k].as_f64().unwrap_or(-1.);
-        if !(230.0..=3000.).contains(&num("w"))
-            || !(300.0..=3000.).contains(&num("h"))
-            || num("margin") < 10.
-            || num("gutter") < 0.
-            || num("w") - 2. * num("margin") - num("gutter") <= 110.
-            || num("h") - 2. * num("margin") < 100.
-            || !(6.0..=42.).contains(&num("size"))
-            || !(1.0..=4.).contains(&num("leading"))
-            || num("size") * num("leading") >= num("h") / 3.
-            || !(0.0..=100.).contains(&num("bleed"))
-        {
-            return Err(format!("Invalid geometry for {doc_id}"));
-        }
+        validate_doc_design(doc_id, d, &effective, &s["design"][doc_id]["partRange"])?;
     }
-    for change in a["changes"].as_array().into_iter().flatten() {
-        if change["patch"]["review"] == "Approved" {
-            let k = key(change, "id")?;
-            if s["approvals"][k].is_object() {
-                let prev = s["approvals"][k].clone();
-                if !s["approvalHistory"].is_object() {
-                    s["approvalHistory"] = json!({});
-                }
-                if !s["approvalHistory"][k].is_array() {
-                    s["approvalHistory"][k] = json!([]);
-                }
-                if let Some(hist) = s["approvalHistory"][k].as_array_mut() {
-                    hist.insert(0, prev);
-                    hist.truncate(MAX_APPROVAL_HISTORY);
-                }
-            }
-            let source_sha = a["sourceSha"]
-                .as_str()
-                .or_else(|| docs[k]["sha"].as_str())
-                .map(str::to_string)
-                .unwrap_or_else(|| json_sha(&docs[k]));
-            let design_hash = json_sha(&s["design"][k]);
-            s["approvals"][k] = json!({
-                "revision": s["revision"].as_u64().unwrap_or(0) + 1,
-                "author": a["author"],
-                "scope": "occurrence",
-                "design": s["design"][k],
-                "source": docs[k]["page_id"],
-                "sourceSha": source_sha,
-                "designHash": design_hash
-            });
-        }
-    }
+    record_approvals(s, docs, a)?;
     let config = &s["settings"];
     if config
         .get("signature")
@@ -316,262 +341,255 @@ pub fn apply(s: &mut V, docs: &V, a: &V) -> Result<(), String> {
     Ok(())
 }
 
-pub fn reconcile(old: &V, new: &V, s: &mut V) -> V {
-    let mut changes = vec![];
-    let mut invalidated = vec![];
-    let mut migrated = vec![];
-    let mut issues = vec![];
-    let mut split_issues = vec![];
-    let mut report = |k: &str, reason: String| {
-        issues.push(json!({"key": id(), "id": k, "reason": reason, "stamp": new["sha"]}));
-    };
-    let next = &new["docs"];
-    for (k, doc) in old["docs"].as_object().unwrap() {
-        if doc == &next[k] {
-            continue;
-        }
-        changes.push(k.clone());
-        if s["design"][k]["review"] == "Approved" {
-            invalidated.push(k.clone());
-        }
-        let parts = next[k]["parts"].as_array().cloned().unwrap_or_default();
-        let maps = next[k]["lineage"].as_array().cloned().unwrap_or_default();
-        let exists = |pid: &V| parts.iter().any(|p| p["id"] == *pid);
-        for thread in s["threads"]
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .filter(|t| t["id"] == *k)
-        {
-            let mut target = thread
-                .get("currentTarget")
-                .unwrap_or(&thread["target"])
-                .clone();
-            let mut missing = false;
-            for field in ["part", "through"] {
-                if !target[field].is_string() {
-                    continue;
+fn reconcile_doc_threads(k: &str, next_doc: &V, parts: &[V], maps: &[V], threads: &mut [V]) {
+    for thread in threads.iter_mut().filter(|t| t["id"] == k) {
+        let mut target = thread
+            .get("currentTarget")
+            .unwrap_or(&thread["target"])
+            .clone();
+        let mut missing = false;
+        for field in ["part", "through"] {
+            if !target[field].is_string() {
+                continue;
+            }
+            let pid = target[field].clone();
+            let quote = target["quote"].as_str().unwrap_or("").trim().to_owned();
+            let mut candidates = parts
+                .iter()
+                .filter(|p| {
+                    p["id"] == pid || maps.iter().any(|m| m["from"] == pid && m["to"] == p["id"])
+                })
+                .collect::<Vec<_>>();
+            if !quote.is_empty() && field == "part" {
+                candidates.retain(|p| p["body"].as_str().unwrap_or("").contains(&quote));
+                if candidates.is_empty() {
+                    candidates = parts
+                        .iter()
+                        .filter(|p| p["body"].as_str().unwrap_or("").contains(&quote))
+                        .collect();
                 }
-                let pid = target[field].clone();
-                let quote = target["quote"].as_str().unwrap_or("").trim().to_owned();
-                let mut candidates = parts
-                    .iter()
-                    .filter(|p| {
-                        p["id"] == pid
-                            || maps.iter().any(|m| m["from"] == pid && m["to"] == p["id"])
-                    })
-                    .collect::<Vec<_>>();
-                if !quote.is_empty() && field == "part" {
-                    candidates.retain(|p| p["body"].as_str().unwrap_or("").contains(&quote));
-                    if candidates.is_empty() {
-                        candidates = parts
-                            .iter()
-                            .filter(|p| p["body"].as_str().unwrap_or("").contains(&quote))
-                            .collect();
-                    }
-                }
-                if candidates.len() != 1 {
+            }
+            if candidates.len() != 1 {
+                missing = true;
+                continue;
+            }
+            if field == "part" && !quote.is_empty() {
+                let text = candidates[0]["body"].as_str().unwrap();
+                if text.matches(&quote).count() != 1 {
                     missing = true;
                     continue;
                 }
-                if field == "part" && !quote.is_empty() {
-                    let text = candidates[0]["body"].as_str().unwrap();
-                    if text.matches(&quote).count() != 1 {
-                        missing = true;
-                        continue;
-                    }
-                    let offset = text.find(&quote).unwrap();
-                    let start = text[..offset].encode_utf16().count();
-                    target["start"] = json!(start);
-                    target["end"] = json!(start + quote.encode_utf16().count());
-                }
-                target[field] = candidates[0]["id"].clone();
-                if field == "part" {
-                    target["part_id"] = target[field].clone();
-                }
+                let offset = text.find(&quote).unwrap();
+                let start = text[..offset].encode_utf16().count();
+                target["start"] = json!(start);
+                target["end"] = json!(start + quote.encode_utf16().count());
             }
-            if target["note"].is_string() {
-                missing |= !next[k]["notes"]
-                    .as_array()
-                    .is_some_and(|v| v.iter().any(|n| n["id"] == target["note"]));
+            target[field] = candidates[0]["id"].clone();
+            if field == "part" {
+                target["part_id"] = target[field].clone();
             }
-            if target["region"].is_array()
-                && target["part"].is_null()
-                && target["note"].is_null()
-                && target["slot"].is_null()
-            {
-                missing = true;
-            }
-            thread["unresolved"] = if missing {
-                json!("Check location against original proof")
-            } else {
-                V::Null
-            };
-            thread["currentTarget"] = target;
         }
-        let mut split_merge_from: HashMap<String, Vec<String>> = HashMap::new();
-        let mut exact_map: HashMap<String, String> = HashMap::new();
-        for mapping in &maps {
-            let (Some(from), Some(to)) = (mapping["from"].as_str(), mapping["to"].as_str()) else {
-                continue;
-            };
-            if !exists(&mapping["to"]) || from == to {
-                continue;
-            }
-            let one = maps
-                .iter()
-                .filter(|m| m["from"] == from || m["to"] == to)
-                .count()
-                == 1;
-            let original = doc["parts"]
+        if target["note"].is_string() {
+            missing |= !next_doc["notes"]
                 .as_array()
-                .unwrap()
-                .iter()
-                .find(|p| p["id"] == from);
-            let Some(original) = original else { continue };
-            let same = parts
-                .iter()
-                .any(|p| p["id"] == to && p["body"] == original["body"]);
-            if !one || !same {
-                split_merge_from
-                    .entry(from.to_string())
-                    .or_default()
-                    .push(to.to_string());
-                continue;
-            }
-            let local = &mut s["design"][k];
-            if local["parts"][to].is_null() && local["parts"][from].is_object() {
-                let old_override = local["parts"]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove(from)
-                    .unwrap();
-                local["parts"][to] = old_override;
-            }
-            for kind in ["notes", "placements"] {
-                for item in local[kind]
-                    .as_object_mut()
-                    .into_iter()
-                    .flatten()
-                    .map(|(_, v)| v)
-                {
-                    if item["anchorPart"] == from {
-                        item["anchorPart"] = json!(to);
-                    }
-                }
-            }
-            exact_map.insert(from.to_string(), to.to_string());
-            migrated.push(json!({"id": k, "from": from, "to": to}));
+                .is_some_and(|v| v.iter().any(|n| n["id"] == target["note"]));
         }
-        if !exact_map.is_empty()
-            && let Some(range) = s["design"][k]["partRange"].as_array_mut()
+        if target["region"].is_array()
+            && target["part"].is_null()
+            && target["note"].is_null()
+            && target["slot"].is_null()
         {
-            for endpoint in range.iter_mut() {
-                if let Some(mapped) = endpoint.as_str().and_then(|eid| exact_map.get(eid)) {
-                    *endpoint = json!(mapped);
-                }
-            }
+            missing = true;
         }
-        for (_, proposal) in s["proposals"].as_object().into_iter().flatten() {
-            if proposal["id"] == *k && !parts.iter().any(|p| p == &proposal["part"]) {
-                report(k, "Concurrent copy-fit proposal requires comparison".into());
-            }
-        }
-        if next.get(k).is_none() {
-            report(
-                k,
-                "Removed from source. Previous design retained in history".into(),
-            );
+        thread["unresolved"] = if missing {
+            json!("Check location against original proof")
+        } else {
+            V::Null
+        };
+        thread["currentTarget"] = target;
+    }
+}
+
+fn migrate_doc_lineage(
+    k: &str,
+    doc: &V,
+    parts: &[V],
+    maps: &[V],
+    s: &mut V,
+    migrated: &mut Vec<V>,
+) -> HashMap<String, Vec<String>> {
+    let mut split_merge_from: HashMap<String, Vec<String>> = HashMap::new();
+    let mut exact_map: HashMap<String, String> = HashMap::new();
+    for mapping in maps {
+        let (Some(from), Some(to)) = (mapping["from"].as_str(), mapping["to"].as_str()) else {
+            continue;
+        };
+        if !parts.iter().any(|p| p["id"] == to) || from == to {
             continue;
         }
-        if !s["design"][k]["partRange"].is_null() {
-            let range = s["design"][k]["partRange"].clone();
-            if let Some(arr) = range.as_array()
-                && arr.len() == 2
+        let one = maps
+            .iter()
+            .filter(|m| m["from"] == from || m["to"] == to)
+            .count()
+            == 1;
+        let Some(original) = doc["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == from)
+        else {
+            continue;
+        };
+        let same = parts
+            .iter()
+            .any(|p| p["id"] == to && p["body"] == original["body"]);
+        if !one || !same {
+            split_merge_from
+                .entry(from.to_string())
+                .or_default()
+                .push(to.to_string());
+            continue;
+        }
+        let local = &mut s["design"][k];
+        if local["parts"][to].is_null() && local["parts"][from].is_object() {
+            let old_override = local["parts"]
+                .as_object_mut()
+                .unwrap()
+                .remove(from)
+                .unwrap();
+            local["parts"][to] = old_override;
+        }
+        for kind in ["notes", "placements"] {
+            for item in local[kind]
+                .as_object_mut()
+                .into_iter()
+                .flatten()
+                .map(|(_, v)| v)
             {
-                let start_idx = arr[0]
-                    .as_str()
-                    .and_then(|sid| parts.iter().position(|p| p["id"].as_str() == Some(sid)));
-                let end_idx = arr[1]
-                    .as_str()
-                    .and_then(|eid| parts.iter().position(|p| p["id"].as_str() == Some(eid)));
-                match (start_idx, end_idx) {
-                    (Some(si), Some(ei)) if si <= ei => {}
-                    (Some(_), Some(_)) => {
-                        report(
-                            k,
-                            format!("partRange {range} invalidated by passage reorder"),
-                        );
-                        s["design"][k]["partRange"] = V::Null;
-                    }
-                    _ => {
-                        let mut missing = Vec::new();
-                        if start_idx.is_none() {
-                            missing.push(arr[0].to_string());
-                        }
-                        if end_idx.is_none() && arr[1] != arr[0] {
-                            missing.push(arr[1].to_string());
-                        }
-                        report(
-                            k,
-                            format!(
-                                "partRange endpoint removed from source: {}",
-                                missing.join(", ")
-                            ),
-                        );
-                        s["design"][k]["partRange"] = V::Null;
-                    }
+                if item["anchorPart"] == from {
+                    item["anchorPart"] = json!(to);
                 }
-            } else {
-                report(k, format!("Invalid partRange cleared: {range}"));
+            }
+        }
+        exact_map.insert(from.to_string(), to.to_string());
+        migrated.push(json!({"id": k, "from": from, "to": to}));
+    }
+    if !exact_map.is_empty()
+        && let Some(range) = s["design"][k]["partRange"].as_array_mut()
+    {
+        for endpoint in range.iter_mut() {
+            if let Some(mapped) = endpoint.as_str().and_then(|eid| exact_map.get(eid)) {
+                *endpoint = json!(mapped);
+            }
+        }
+    }
+    split_merge_from
+}
+
+fn reconcile_part_range(k: &str, parts: &[V], s: &mut V, report: &mut dyn FnMut(&str, String)) {
+    if s["design"][k]["partRange"].is_null() {
+        return;
+    }
+    let range = s["design"][k]["partRange"].clone();
+    if let Some(arr) = range.as_array()
+        && arr.len() == 2
+    {
+        let start_idx = arr[0]
+            .as_str()
+            .and_then(|sid| parts.iter().position(|p| p["id"].as_str() == Some(sid)));
+        let end_idx = arr[1]
+            .as_str()
+            .and_then(|eid| parts.iter().position(|p| p["id"].as_str() == Some(eid)));
+        match (start_idx, end_idx) {
+            (Some(si), Some(ei)) if si <= ei => {}
+            (Some(_), Some(_)) => {
+                report(
+                    k,
+                    format!("partRange {range} invalidated by passage reorder"),
+                );
+                s["design"][k]["partRange"] = V::Null;
+            }
+            _ => {
+                let mut missing = Vec::new();
+                if start_idx.is_none() {
+                    missing.push(arr[0].to_string());
+                }
+                if end_idx.is_none() && arr[1] != arr[0] {
+                    missing.push(arr[1].to_string());
+                }
+                report(
+                    k,
+                    format!(
+                        "partRange endpoint removed from source: {}",
+                        missing.join(", ")
+                    ),
+                );
                 s["design"][k]["partRange"] = V::Null;
             }
         }
-        if doc["page_id"] != next[k]["page_id"] {
-            report(k, "Placement now references a different page".into());
-        }
-        for field in ["parts", "notes", "slots"] {
-            for part in doc[field].as_array().unwrap() {
-                let pid = part["id"].as_str().unwrap();
-                let after = next[k][field]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|x| x["id"] == pid);
-                if field == "parts" && migrated.iter().any(|m| m["id"] == *k && m["from"] == pid) {
-                    continue;
-                }
-                if let Some(next_part) = after {
-                    if field == "parts"
-                        && next_part["body"] != part["body"]
-                        && s["design"][k]["parts"][pid]["letters"].is_object()
-                    {
-                        report(k, format!("Review character adjustments on {pid}"));
-                    }
-                } else if field == "parts"
-                    && let Some(cands) = split_merge_from.get(pid)
+    } else {
+        report(k, format!("Invalid partRange cleared: {range}"));
+        s["design"][k]["partRange"] = V::Null;
+    }
+}
+
+fn reconcile_doc_fields(
+    k: &str,
+    doc: &V,
+    next_doc: &V,
+    s: &V,
+    migrated: &[V],
+    split_merge_from: &HashMap<String, Vec<String>>,
+) -> (Vec<V>, Vec<String>) {
+    let mut split_issues = Vec::new();
+    let mut reasons = Vec::new();
+    for field in ["parts", "notes", "slots"] {
+        for part in doc[field].as_array().unwrap() {
+            let pid = part["id"].as_str().unwrap();
+            let after = next_doc[field]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|x| x["id"] == pid);
+            if field == "parts" && migrated.iter().any(|m| m["id"] == k && m["from"] == pid) {
+                continue;
+            }
+            if let Some(next_part) = after {
+                if field == "parts"
+                    && next_part["body"] != part["body"]
+                    && s["design"][k]["parts"][pid]["letters"].is_object()
                 {
-                    let msg = format!("Passage {pid} split/merged or edited — confirm target");
-                    split_issues.push(json!({
-                        "key": id(),
-                        "id": k,
-                        "kind": "split_or_merge",
-                        "from": pid,
-                        "candidates": cands,
-                        "reason": msg,
-                        "message": msg,
-                        "stamp": new["sha"]
-                    }));
-                } else {
-                    report(k, format!("Removed {field} binding {pid}"));
+                    reasons.push(format!("Review character adjustments on {pid}"));
                 }
+            } else if field == "parts"
+                && let Some(cands) = split_merge_from.get(pid)
+            {
+                let msg = format!("Passage {pid} split/merged or edited — confirm target");
+                split_issues.push(json!({
+                    "key": id(),
+                    "id": k,
+                    "kind": "split_or_merge",
+                    "from": pid,
+                    "candidates": cands,
+                    "reason": msg,
+                    "message": msg
+                }));
+            } else {
+                reasons.push(format!("Removed {field} binding {pid}"));
             }
         }
-        s["design"][k]["review"] = json!("Draft");
-        if next[k]["group"] != doc["group"] {
-            report(k, "Source grouping changed. Check print position".into());
-        }
     }
+    (split_issues, reasons)
+}
+
+fn reconcile_orders_and_anchors(
+    old: &V,
+    new: &V,
+    s: &mut V,
+    changes: &mut Vec<String>,
+    report: &mut dyn FnMut(&str, String),
+) {
+    let next = &new["docs"];
     let follow = s["orders"] == old["orders"] && s["volumes"] == old["volumes"];
     if follow {
         s["orders"] = new["orders"].clone();
@@ -625,6 +643,67 @@ pub fn reconcile(old: &V, new: &V, s: &mut V) -> V {
             design["insertAfter"] = V::Null;
         }
     }
+}
+
+pub fn reconcile(old: &V, new: &V, s: &mut V) -> V {
+    let mut changes = vec![];
+    let mut invalidated = vec![];
+    let mut migrated = vec![];
+    let mut issues = vec![];
+    let mut split_issues = vec![];
+    let mut report = |k: &str, reason: String| {
+        issues.push(json!({"key": id(), "id": k, "reason": reason, "stamp": new["sha"]}));
+    };
+    let next = &new["docs"];
+    for (k, doc) in old["docs"].as_object().unwrap() {
+        if doc == &next[k] {
+            continue;
+        }
+        changes.push(k.clone());
+        if s["design"][k]["review"] == "Approved" {
+            invalidated.push(k.clone());
+        }
+        let parts = next[k]["parts"].as_array().cloned().unwrap_or_default();
+        let maps = next[k]["lineage"].as_array().cloned().unwrap_or_default();
+        reconcile_doc_threads(
+            k,
+            &next[k],
+            &parts,
+            &maps,
+            s["threads"].as_array_mut().unwrap(),
+        );
+        let split_merge_from = migrate_doc_lineage(k, doc, &parts, &maps, s, &mut migrated);
+        for (_, proposal) in s["proposals"].as_object().into_iter().flatten() {
+            if proposal["id"] == *k && !parts.iter().any(|p| p == &proposal["part"]) {
+                report(k, "Concurrent copy-fit proposal requires comparison".into());
+            }
+        }
+        if next.get(k).is_none() {
+            report(
+                k,
+                "Removed from source. Previous design retained in history".into(),
+            );
+            continue;
+        }
+        reconcile_part_range(k, &parts, s, &mut report);
+        if doc["page_id"] != next[k]["page_id"] {
+            report(k, "Placement now references a different page".into());
+        }
+        let (mut doc_splits, doc_reasons) =
+            reconcile_doc_fields(k, doc, &next[k], s, &migrated, &split_merge_from);
+        for item in &mut doc_splits {
+            item["stamp"] = new["sha"].clone();
+        }
+        split_issues.extend(doc_splits);
+        for reason in doc_reasons {
+            report(k, reason);
+        }
+        s["design"][k]["review"] = json!("Draft");
+        if next[k]["group"] != doc["group"] {
+            report(k, "Source grouping changed. Check print position".into());
+        }
+    }
+    reconcile_orders_and_anchors(old, new, s, &mut changes, &mut report);
     issues.extend(split_issues);
     if !s["reconciliation"].is_array() {
         s["reconciliation"] = json!([]);

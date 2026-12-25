@@ -33,7 +33,7 @@ test: web server
 
 check: test
 	cargo fmt --check
-	cargo clippy --locked --all-targets -- -D warnings
+	cargo clippy --locked --all-targets -- -D warnings -W clippy::cognitive_complexity
 	pnpm exec eslint .
 	pnpm exec tsc --noEmit
 	terraform fmt -check -recursive infrastructure/terraform
