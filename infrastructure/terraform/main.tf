@@ -146,9 +146,9 @@ module "api" {
       reserved_concurrent_executions = 5
       routes = [
         {
-          priority      = 562
-          key_priority  = 560
-          paths         = ["/api/*", "/media/*", "/proofs/*"]
+          priority      = 567
+          key_priority  = 566
+          paths         = ["/*"]
           authenticated = true
           jwt_claims = [
             { name = "client_id", values = [local.web_client_id] },
@@ -163,17 +163,6 @@ module "api" {
           authenticated = true
           jwt_claims = [
             { name = "aud", values = ["https://${local.api_hostname}/mcp"] },
-            { name = "ahara_apps", format = "string-array", values = ["presswright"] },
-            { name = "token_use", values = ["access"] },
-          ]
-        },
-        {
-          priority      = 566
-          key_priority  = 565
-          paths         = ["/stage", "/manifest"]
-          authenticated = true
-          jwt_claims = [
-            { name = "client_id", values = [local.web_client_id] },
             { name = "ahara_apps", format = "string-array", values = ["presswright"] },
             { name = "token_use", values = ["access"] },
           ]
