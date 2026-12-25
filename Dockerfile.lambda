@@ -1,9 +1,0 @@
-# Build the main image first. Supply the organization's pinned Lambda Web Adapter image.
-ARG PRESS_IMAGE
-ARG ADAPTER_IMAGE
-FROM ${ADAPTER_IMAGE} AS adapter
-FROM ${PRESS_IMAGE}
-COPY --from=adapter /lambda-adapter /opt/extensions/lambda-adapter
-ENV AWS_LWA_PORT=3611 AWS_LWA_READINESS_CHECK_PATH=/health AWS_LWA_READINESS_CHECK_MIN_UNHEALTHY_STATUS=500 PRESS_API_ONLY=1
-ENTRYPOINT ["/bin/bash","/app/infrastructure/start.sh"]
-CMD []

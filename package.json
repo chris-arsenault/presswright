@@ -1,26 +1,20 @@
 {
   "name": "presswright",
   "version": "1.0.0",
-  "description": "",
-  "scripts": {
-    "test": "node --import tsx scripts/test.ts",
-    "build": "vite build",
-    "dev": "vite",
-    "start": "cargo run",
-    "typecheck": "tsc --noEmit",
-    "test:studio": "node --import tsx scripts/studio-test.ts"
-  },
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/chris-arsenault/presswright.git"
-  },
-  "keywords": [],
-  "author": "",
+  "description": "Presswright editorial proofing and print composition studio",
+  "private": true,
   "type": "module",
-  "bugs": {
-    "url": "https://github.com/chris-arsenault/presswright/issues"
+  "packageManager": "pnpm@10.29.3",
+  "scripts": {
+    "build": "vite build && pnpm run build:worker",
+    "build:worker": "node --import tsx scripts/build-worker.ts",
+    "dev": "vite",
+    "lint": "eslint .",
+    "start": "cargo run",
+    "test": "node --import tsx scripts/test.ts",
+    "test:studio": "node --import tsx scripts/studio-test.ts",
+    "typecheck": "tsc --noEmit"
   },
-  "homepage": "https://github.com/chris-arsenault/presswright#readme",
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1197.0",
     "@aws-sdk/s3-request-presigner": "^3.1197.0",
@@ -29,25 +23,36 @@
     "@napi-rs/canvas": "^1.2.1",
     "@pdf-lib/fontkit": "^1.1.1",
     "@tanstack/react-query": "^5.108.9",
-    "@types/node": "^26.6.12",
-    "@types/opentype.js": "^1.3.10",
-    "@types/react": "^19.3.4",
-    "@types/react-dom": "^19.3.0",
     "hyphenation.en-us": "^0.2.1",
     "hypher": "^0.2.5",
-    "jose": "^6.3.1",
     "jszip": "^3.10.2",
     "lucide-react": "^1.96.0",
     "oidc-client-ts": "^3.5.0",
     "opentype.js": "^2.0.2",
     "pdf-lib": "^1.17.1",
-    "prettier": "^3.10.3",
+    "pg": "^8.16.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "tsx": "^4.23.16",
-    "typescript": "^7.1.2",
-    "vite": "^8.4.6",
     "zustand": "^5.1.1"
   },
-  "private": true
+  "devDependencies": {
+    "@eslint/js": "^9.39.3",
+    "@types/node": "^24.10.1",
+    "@types/opentype.js": "^1.3.10",
+    "@types/pg": "^8.15.4",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "esbuild": "^0.28.2",
+    "eslint": "^9.39.3",
+    "eslint-config-prettier": "^10.1.8",
+    "eslint-plugin-jsx-a11y": "^6.10.2",
+    "eslint-plugin-react": "^7.37.5",
+    "eslint-plugin-react-hooks": "^7.0.1",
+    "globals": "^17.3.0",
+    "prettier": "^3.10.3",
+    "tsx": "^4.23.16",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.56.1",
+    "vite": "^8.4.6"
+  }
 }

@@ -1,19 +1,7 @@
-import { inkCoverage } from "./press";
-import { plate, transform } from "./press";
-import { shade } from "../web/engine";
-import { bindDocument } from "../web/engine";
-import { audit, suggestions } from "../web/bindings";
-import { impact } from "./impact";
-import { drawRun } from "./type";
-import { describe, shape } from "../web/typography";
-import { jacket, endpaper } from "../web/cover";
-import { createHash } from "node:crypto";
-import { owns, isolate } from "../web/volume";
-import fs from "node:fs";
-import { execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { createCanvas, loadImage } from "@napi-rs/canvas";
+import { inkCoverage, plate, transform } from "./press";
 import {
+  shade,
+  bindDocument,
   init,
   names,
   advance,
@@ -24,60 +12,79 @@ import {
   styleSources,
   fonts,
 } from "../web/engine";
-import { volumeComposer, spread } from "../web/volume";
+import { audit, suggestions } from "../web/bindings";
+import { impact } from "./impact";
+import { drawRun } from "./type";
+import { describe, shape } from "../web/typography";
+import { jacket, endpaper } from "../web/cover";
+import { createHash, randomUUID } from "node:crypto";
+import { owns, isolate, volumeComposer, spread } from "../web/volume";
+import fs from "node:fs";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { createCanvas, loadImage } from "@napi-rs/canvas";
 import { writeIdml } from "./idml";
 import { PDFDocument, rgb, cmyk } from "pdf-lib";
 import fontkit from "@pdf-lib/fontkit";
 import JSZip from "jszip";
-const {
-  op,
-  book,
-  state: s,
-  args: a,
-  root: job,
-} = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
-book.fonts = [...(book.fonts || []), ...(s.fonts || [])];
-const bytes = [...names, ...(book.fonts || [])].map((n) => {
-  if (!/^[a-z0-9_. -]+\.(ttf|otf)$/i.test(n))
-    throw Error("Invalid font filename");
-  return fs.readFileSync((names.includes(n) ? "public/" : job + "/font/") + n);
-});
-init(bytes.map((b) => new Uint8Array(b).buffer));
-const base = randomUUID(),
-  root = job + "/" + base;
-const ids: string[] = a.ids || (a.id ? [a.id] : s.orders[a.volume ?? 0]);
-const docs = ids.map((id) => book.docs[id]);
-if (!docs.length || docs.some((d) => !d)) throw Error("Select valid documents");
-const result = (obj: any) =>
-  process.stdout.write(JSON.stringify({ revision: s.revision, ...obj }));
-function file(k: string, full = false) {
-  if (!/^[\w.:-]+$/.test(k) || k.startsWith(".")) throw Error("Invalid asset");
-  const proxy = job + "/proxy/" + k,
-    original = job + "/art/" + k;
-  return fs.existsSync(original) && (full || !fs.existsSync(proxy))
-    ? original
-    : proxy;
-}
-const load = (k: string) => loadImage(fs.readFileSync(file(k)));
-async function requestMedia(pages: any[]) {
-  const keys = [
-    ...new Set(
-      pages.flatMap((p) =>
-        p.ops.filter((o: any) => o.asset).map((o: any) => o.asset),
-      ),
-    ),
-  ];
-  process.stdout.write(JSON.stringify(keys) + "\n");
-  for await (const chunk of process.stdin) {
+
+export type WorkerInput = {
+  root: string;
+  op: string;
+  args: any;
+  book: any;
+  state: any;
+  resourceDir: string;
+  fetchAssets: (keys: string[], variant: "art" | "proxy" | "font") => Promise<void>;
+};
+
+export async function executeWorkerOp(input: WorkerInput): Promise<any> {
+  const { op, book, state: s, args: a, root: job, resourceDir, fetchAssets } = input;
+  const customFonts = [...new Set<string>([...(book.fonts || []), ...(s.fonts || [])])];
+  book.fonts = customFonts;
+  if (customFonts.length) {
+    await fetchAssets(customFonts, "font");
   }
-}
-async function main() {
+  const bytes = [...names, ...customFonts].map((n) => {
+    if (!/^[a-z0-9_. -]+\.(ttf|otf)$/i.test(n)) {
+      throw Error("Invalid font filename");
+    }
+    const fontPath = names.includes(n)
+      ? path.join(resourceDir, "public", n)
+      : path.join(job, "font", n);
+    return fs.readFileSync(fontPath);
+  });
+  init(bytes.map((b) => new Uint8Array(b).buffer));
+  const base = randomUUID();
+  const root = path.join(job, base);
+  const ids: string[] = a.ids || (a.id ? [a.id] : s.orders[a.volume ?? 0]);
+  const docs = ids.map((id) => book.docs[id]);
+  if (!docs.length || docs.some((d) => !d)) throw Error("Select valid documents");
+  const result = (obj: any) => ({ revision: s.revision, ...obj });
+
+  function file(k: string, full = false) {
+    if (!/^[\w.:-]+$/.test(k) || k.startsWith(".")) throw Error("Invalid asset");
+    const proxy = path.join(job, "proxy", k);
+    const original = path.join(job, "art", k);
+    return fs.existsSync(original) && (full || !fs.existsSync(proxy)) ? original : proxy;
+  }
+  const load = (k: string) => loadImage(fs.readFileSync(file(k)));
+
+  async function requestMedia(pages: any[], variant: "art" | "proxy") {
+    const keys = [
+      ...new Set<string>(
+        pages.flatMap((p) => p.ops.filter((o: any) => o.asset).map((o: any) => o.asset)),
+      ),
+    ];
+    if (keys.length) {
+      await fetchAssets(keys, variant);
+    }
+  }
+
   if (op === "layout_impact") {
-    await requestMedia([]);
     return result(impact(book, a.baseline, s, a.volume, a.original));
   }
   if (op === "inspect_bindings") {
-    await requestMedia([]);
     const unresolved = docs.flatMap((d) => {
       const bound = bindDocument(d, s);
       return ["notes", "slots"].flatMap((kind) =>
@@ -95,21 +102,21 @@ async function main() {
     });
     return result({ unresolved });
   }
-  const volume = s.orders.findIndex((order: string[]) =>
-    order.includes(ids[0]),
-  );
-  if (ids.some((id) => !s.orders[volume].includes(id)))
+
+  const volume = s.orders.findIndex((order: string[]) => order.includes(ids[0]));
+  if (ids.some((id) => !s.orders[volume].includes(id))) {
     throw Error("Select works from one volume");
-  const paginate = volumeComposer(),
-    full =
-      a.component === "endpaper"
-        ? { pages: [endpaper(s, volume)], toc: [] }
-        : a.component === "cover" || a.component === "mask"
-          ? {
-              pages: [jacket(book, s, volume, a.component === "mask")],
-              toc: [],
-            }
-          : paginate(book, s, volume);
+  }
+  const paginate = volumeComposer();
+  const full =
+    a.component === "endpaper"
+      ? { pages: [endpaper(s, volume)], toc: [] }
+      : a.component === "cover" || a.component === "mask"
+        ? {
+            pages: [jacket(book, s, volume, a.component === "mask")],
+            toc: [],
+          }
+        : paginate(book, s, volume);
   const local = full.pages.filter((p) => owns(p, docs[0].id));
   const at = a.target;
   const matches = (p: any) =>
@@ -125,8 +132,7 @@ async function main() {
               (at.start == null || (o.start <= at.start && o.end > at.start))),
     );
   const requested = local[a.page ?? 0];
-  const selected =
-    at && !matches(requested) ? local.find(matches) || requested : requested;
+  const selected = at && !matches(requested) ? local.find(matches) || requested : requested;
   const folios = local.map((p) => p.folio);
   const meta = {
     revision: s.revision,
@@ -136,11 +142,11 @@ async function main() {
     folios,
     preview: !!a.preview,
   };
+
   if (op === "rank_templates") {
-    await requestMedia([]);
-    const d = docs[0],
-      order = s.orders[volume],
-      next = order[order.indexOf(d.id) + 1];
+    const d = docs[0];
+    const order = s.orders[volume];
+    const next = order[order.indexOf(d.id) + 1];
     const rankings = a.assets
       .map((name: string) => {
         const template = s.templates[name];
@@ -152,18 +158,15 @@ async function main() {
             [d.id]: { ...s.design[d.id], template: name },
           },
         };
-        const output = paginate(book, state, volume).pages,
-          work = output.filter((p) => owns(p, d.id)),
-          issues = work.flatMap((p) => p.issues);
+        const output = paginate(book, state, volume).pages;
+        const work = output.filter((p) => owns(p, d.id));
+        const issues = work.flatMap((p) => p.issues);
         const images = work.flatMap((p) =>
-          p.ops.filter(
-            (o) => o.owner === d.id && o.asset && o.slot !== "background",
-          ),
+          p.ops.filter((o) => o.owner === d.id && o.asset && o.slot !== "background"),
         );
         const missing = Math.max(
           0,
-          d.slots.filter((o: any) => o.required !== false).length -
-            images.length,
+          d.slots.filter((o: any) => o.required !== false).length - images.length,
         );
         const target = s.design[d.id]?.prominence ?? d.prominence ?? 1;
         const waste = work.length
@@ -194,18 +197,16 @@ async function main() {
           pageDelta: output.length - full.pages.length,
         };
       })
-      .sort((a: any, b: any) => a.score - b.score);
+      .sort((x: any, y: any) => x.score - y.score);
     return result({ rankings });
   }
+
   if (op === "inspect_typography") {
-    await requestMedia([]);
-    const localStyle = style(docs[0], s),
-      part = localStyle.parts?.[a.part] || {},
-      index = part.font ?? localStyle.font;
+    const localStyle = style(docs[0], s);
+    const part = localStyle.parts?.[a.part] || {};
+    const index = part.font ?? localStyle.font;
     const sample =
-      a.body ||
-      docs[0].parts.find((x: any) => x.id === a.part)?.body ||
-      docs[0].title;
+      a.body || docs[0].parts.find((x: any) => x.id === a.part)?.body || docs[0].title;
     const recipe = {
       features: { ...localStyle.features, ...part.features },
       axes: part.axes || localStyle.axes,
@@ -215,25 +216,17 @@ async function main() {
       ...describe(i),
       sha256: createHash("sha256").update(b).digest("hex"),
     }));
-    const run = shape(
-      sample.slice(0, 300),
-      index,
-      part.size || localStyle.size,
-      part.tracking || 0,
-      recipe,
-    );
+    const run = shape(sample.slice(0, 300), index, part.size || localStyle.size, part.tracking || 0, recipe);
     return result({
       faces,
       recipe,
       index,
       run,
-      missing: run.glyphs
-        .filter((g: any) => !g.id)
-        .map((g: any) => g.codePoints),
+      missing: run.glyphs.filter((g: any) => !g.id).map((g: any) => g.codePoints),
     });
   }
+
   if (op === "read_layout") {
-    await requestMedia([]);
     if (!selected) throw Error("Invalid page");
     return result({
       ...meta,
@@ -243,6 +236,7 @@ async function main() {
       inheritedFrom: styleSources(docs[0], s),
     });
   }
+
   if (
     op === "render_spread" ||
     op === "render_contact_sheet" ||
@@ -253,16 +247,16 @@ async function main() {
     const pages =
       op === "audition_art"
         ? a.assets.slice(0, 12).map((asset: string) => {
-            const d = docs[0],
-              slot = a.slot || "lead",
-              local = s.design[d.id] || {};
+            const d = docs[0];
+            const slot = a.slot || "lead";
+            const localDesign = s.design[d.id] || {};
             const change =
               slot === "lead"
                 ? { image: asset }
-                : { images: { ...local.images, [slot]: asset } };
+                : { images: { ...localDesign.images, [slot]: asset } };
             const draft = {
               ...s,
-              design: { ...s.design, [d.id]: { ...local, ...change } },
+              design: { ...s.design, [d.id]: { ...localDesign, ...change } },
             };
             const found = paginate(book, draft, volume).pages.find(
               (p) =>
@@ -278,20 +272,15 @@ async function main() {
             return found;
           })
         : sheet
-          ? ids.slice(0, 16).map((id) =>
-              isolate(
-                full.pages.find((p) => owns(p, id))!,
-                id,
-              ),
-            )
+          ? ids.slice(0, 16).map((id) => isolate(full.pages.find((p) => owns(p, id))!, id))
           : selected
             ? spread(full.pages, selected)
             : [];
     if (!pages.length) throw Error("Page out of range");
-    await requestMedia(pages);
-    const cols = Math.min(pages.length, sheet ? 4 : 2),
-      w = sheet ? 288 : 800,
-      h = Math.ceil(Math.max(...pages.map((p) => p.h / p.w)) * w);
+    await requestMedia(pages, "proxy");
+    const cols = Math.min(pages.length, sheet ? 4 : 2);
+    const w = sheet ? 288 : 800;
+    const h = Math.ceil(Math.max(...pages.map((p) => p.h / p.w)) * w);
     const c = createCanvas(
       (w + 12) * cols + 12,
       Math.ceil(pages.length / cols) * (h + 12) + 12,
@@ -302,22 +291,19 @@ async function main() {
     for (const [i, p] of pages.entries()) {
       const tmp = createCanvas(1, 1);
       await paint(tmp, p, load, w / p.w);
-      ctx.drawImage(
-        tmp,
-        12 + (i % cols) * (w + 12),
-        12 + Math.floor(i / cols) * (h + 12),
-      );
+      ctx.drawImage(tmp, 12 + (i % cols) * (w + 12), 12 + Math.floor(i / cols) * (h + 12));
     }
-    if (op === "audition_art")
-      for (const [i, k] of a.assets.slice(0, 12).entries()) {
-        const x = 12 + (i % cols) * (w + 12),
-          y = 12 + Math.floor(i / cols) * (h + 12);
+    if (op === "audition_art") {
+      for (const [i] of a.assets.slice(0, 12).entries()) {
+        const x = 12 + (i % cols) * (w + 12);
+        const y = 12 + Math.floor(i / cols) * (h + 12);
         ctx.fillStyle = "#222";
         ctx.fillRect(x, y, 28, 20);
         ctx.fillStyle = "#fff";
         ctx.font = "14px sans-serif";
         ctx.fillText(String(i + 1), x + 5, y + 15);
       }
+    }
     const png = c.toBuffer("image/png");
     fs.writeFileSync(root + ".png", png);
     return result({
@@ -347,16 +333,15 @@ async function main() {
       issues: pages.flatMap((p) => p.issues),
     });
   }
+
   const pages =
-      (!a.component || a.component === "interior") && (a.id || a.ids)
-        ? full.pages.filter((p) => ids.some((id) => owns(p, id)))
-        : full.pages,
-    issues: any[] = [],
-    toc = full.toc.filter((row) => ids.includes(row.id));
+    (!a.component || a.component === "interior") && (a.id || a.ids)
+      ? full.pages.filter((p) => ids.some((id) => owns(p, id)))
+      : full.pages;
+  const issues: any[] = [];
+  const toc = full.toc.filter((row) => ids.includes(row.id));
   const coverage =
-    a.component === "endpaper" ||
-    a.component === "cover" ||
-    a.component === "mask"
+    a.component === "endpaper" || a.component === "cover" || a.component === "mask"
       ? undefined
       : audit(book, s, pages, ids);
   if (a.component === "cover" || a.component === "mask") {
@@ -365,29 +350,27 @@ async function main() {
       spec?.confirmation &&
       (spec.confirmation.pages !== paginate(book, s, volume).pages.length ||
         spec.confirmation.stock !== s.settings.stock)
-    )
+    ) {
       issues.push({
         issues: ["Unconfirmed cover · stock or page count changed"],
       });
+    }
   }
   if (coverage) issues.push(...coverage.issues);
-  await requestMedia(pages);
+  await requestMedia(pages, "art");
+
   for (const p of pages) {
     for (const x of p.ops) {
       if (x.asset) {
-        const path = file(x.asset, true);
-        if (!fs.existsSync(path)) p.issues.push("Missing file " + x.asset);
-        else if (path.includes("/proxy/"))
-          p.issues.push("Preview only " + x.asset);
+        const assetPath = file(x.asset, true);
+        if (!fs.existsSync(assetPath)) p.issues.push("Missing file " + x.asset);
+        else if (assetPath.includes("/proxy/")) p.issues.push("Preview only " + x.asset);
         else {
-          const { width, height } = await loadImage(fs.readFileSync(path));
-          const [, , cw, ch] = crop(x, { width, height }),
-            turn = x.grade.rotate % 180 === 90;
+          const { width, height } = await loadImage(fs.readFileSync(assetPath));
+          const [, , cw, ch] = crop(x, { width, height });
+          const turn = x.grade.rotate % 180 === 90;
           const dpi = Math.floor(
-            Math.min(
-              (cw * 72) / (turn ? x.h : x.w),
-              (ch * 72) / (turn ? x.w : x.h),
-            ),
+            Math.min((cw * 72) / (turn ? x.h : x.w), (ch * 72) / (turn ? x.w : x.h)),
           );
           x.ppi = dpi;
           for (const panel of p.ops.filter(
@@ -400,74 +383,68 @@ async function main() {
               o.x + o.w > x.x &&
               o.y + o.h > x.y,
           )) {
-            if ((panel.opacity ?? 1) < 0.82)
+            if ((panel.opacity ?? 1) < 0.82) {
               p.issues.push("Inspect overlay contrast · " + panel.note);
+            }
             for (const [u, v, r, b] of x.protectedAreas || []) {
-              const px =
-                  x.x +
-                  ((u * width - crop(x, { width, height })[0]) * x.w) / cw,
-                py =
-                  x.y +
-                  ((v * height - crop(x, { width, height })[1]) * x.h) / ch;
+              const px = x.x + ((u * width - crop(x, { width, height })[0]) * x.w) / cw;
+              const py = x.y + ((v * height - crop(x, { width, height })[1]) * x.h) / ch;
               if (
                 panel.x < px + (r * width * x.w) / cw &&
                 panel.x + panel.w > px &&
                 panel.y < py + (b * height * x.h) / ch &&
                 panel.y + panel.h > py
-              )
+              ) {
                 p.issues.push("Protected art overlap · " + panel.note);
+              }
             }
           }
-          if (dpi < (s.settings.ppiBySlot?.[x.slot] || s.settings.ppi || 300))
+          if (dpi < (s.settings.ppiBySlot?.[x.slot] || s.settings.ppi || 300)) {
             p.issues.push(dpi + " PPI · " + x.asset);
+          }
         }
       }
     }
     for (const o of p.ops) {
-      if (
-        s.settings.minRule &&
-        o.type === "box" &&
-        Math.min(o.w, o.h) < s.settings.minRule
-      )
+      if (s.settings.minRule && o.type === "box" && Math.min(o.w, o.h) < s.settings.minRule) {
         p.issues.push("Thin rule · " + Math.min(o.w, o.h) + " pt");
+      }
       if (
         s.settings.safe &&
         o.type === "text" &&
         !o.furniture &&
-        Math.min(o.x, p.w - o.x - o.w, o.y - o.size, p.h - o.y) <
-          s.settings.safe
-      )
+        Math.min(o.x, p.w - o.x - o.w, o.y - o.size, p.h - o.y) < s.settings.safe
+      ) {
         p.issues.push("Unsafe type · " + (o.part || "cover"));
+      }
     }
-    if (p.issues.length)
-      issues.push({ id: p.id, page: p.folio, issues: p.issues });
+    if (p.issues.length) issues.push({ id: p.id, page: p.folio, issues: p.issues });
   }
-  for (const thread of s.threads)
-    if (
-      ["ready", "open"].includes(thread.status) &&
-      (!thread.id || ids.includes(thread.id))
-    )
+  for (const thread of s.threads) {
+    if (["ready", "open"].includes(thread.status) && (!thread.id || ids.includes(thread.id))) {
       issues.push({
         id: thread.id,
         issues: ["Review " + thread.status + " · " + thread.finding],
       });
-  for (const item of s.reconciliation || [])
+    }
+  }
+  for (const item of s.reconciliation || []) {
     if (!item.resolved) issues.push({ id: item.id, issues: [item.reason] });
-  if (a.component === "mask" && !["pdf", undefined].includes(a.format))
+  }
+  if (a.component === "mask" && !["pdf", undefined].includes(a.format)) {
     throw Error("Use proof PDF for a vector finishing mask");
+  }
   const used = new Set<number>(
-    pages.flatMap((p) =>
-      p.ops.filter((o) => o.type === "text").map((o) => o.font),
-    ),
+    pages.flatMap((p) => p.ops.filter((o) => o.type === "text").map((o) => o.font)),
   );
   const restricted = [...used].filter((i) => describe(i).restricted);
-  if (restricted.length)
+  if (restricted.length) {
     issues.push({
       issues: [
-        "Font embedding restricted: " +
-          restricted.map((i) => describe(i).name).join(", "),
+        "Font embedding restricted: " + restricted.map((i) => describe(i).name).join(", "),
       ],
     });
+  }
   const blockers =
     /Missing |Preview only|Outside trim|Unmatched image|Unplaced note|Inconsistent trim|Broken reference|Reference overflow|Overset layer|Container overflow|Long line|Note obscures|Facing note|Review anchor|Unsafe type|Geometry lock|Note collision|Below minimum|Pinned note conflict|Unconfirmed cover|Font embedding restricted|Protected art overlap|Detached insertion|Thin rule/;
   for (const entry of issues) {
@@ -475,57 +452,63 @@ async function main() {
       (v: string) =>
         blockers.test(v) ||
         (s.settings.strictPpi && v.includes(" PPI")) ||
-        (s.reconciliation || []).some(
-          (r: any) => !r.resolved && r.reason === v,
-        ),
+        (s.reconciliation || []).some((r: any) => !r.resolved && r.reason === v),
     )
       ? "error"
       : "review";
   }
-  if (op === "preflight")
+  if (op === "preflight") {
     return result({
       pages: pages.length,
       coverage: coverage?.tally,
       issues,
       toc,
     });
+  }
+
   for (const p of pages) p.ops = p.ops.filter((o) => !o.proofOnly);
   for (const index of used) {
-    const name = book.fonts[index - names.length],
-      rights = s.settings.fontRights?.[name];
+    const name = book.fonts[index - names.length];
+    const rights = s.settings.fontRights?.[name];
     if (
       rights?.preview === false ||
       (["x1a", "x4"].includes(a.format) && rights?.production === false)
-    )
+    ) {
       throw Error("Font permission denied · " + name);
+    }
   }
   if (restricted.length) throw Error("Select a face with embedding permission");
+
   const handoff = a.format === "handoff";
-  let ink, profileHash;
+  let ink;
+  let profileHash;
   let ext = handoff ? "pdf" : a.format || "pdf";
+
   if (ext === "archive" || ext === "idml") {
     const z = new JSZip();
     if (ext === "archive") {
-      for (const name of book.fonts || [])
-        if (s.settings.fontRights?.[name]?.redistribute === true)
-          z.file("fonts/" + name, fs.readFileSync(job + "/font/" + name));
+      for (const name of book.fonts || []) {
+        if (s.settings.fontRights?.[name]?.redistribute === true) {
+          z.file("fonts/" + name, fs.readFileSync(path.join(job, "font", name)));
+        }
+      }
       z.file("edition.json", JSON.stringify(s));
       z.file("source.json", JSON.stringify(book));
       z.file("toc.json", JSON.stringify(toc));
       z.file("diagnostics.json", JSON.stringify(issues));
       for (const x of new Set<string>(
-        pages.flatMap((p) =>
-          p.ops.filter((o: any) => o.asset).map((o: any) => o.asset),
-        ),
-      ))
-        if (fs.existsSync(file(x, true)))
-          z.file("art/" + x, fs.readFileSync(file(x, true)));
+        pages.flatMap((p) => p.ops.filter((o: any) => o.asset).map((o: any) => o.asset)),
+      )) {
+        if (fs.existsSync(file(x, true))) z.file("art/" + x, fs.readFileSync(file(x, true)));
+      }
       const sums: Record<string, string> = {};
-      for (const [name, entry] of Object.entries(z.files))
-        if (!entry.dir)
+      for (const [name, entry] of Object.entries(z.files)) {
+        if (!entry.dir) {
           sums[name] = createHash("sha256")
             .update(await entry.async("nodebuffer"))
             .digest("hex");
+        }
+      }
       z.file(
         "manifest.json",
         JSON.stringify(
@@ -537,8 +520,7 @@ async function main() {
               sha256: createHash("sha256").update(b).digest("hex"),
               external:
                 i >= names.length &&
-                !s.settings.fontRights?.[book.fonts[i - names.length]]
-                  ?.redistribute,
+                !s.settings.fontRights?.[book.fonts[i - names.length]]?.redistribute,
             })),
             revision: s.revision,
             source: book.sha,
@@ -554,7 +536,7 @@ async function main() {
     } else {
       await writeIdml(z, pages, (k) => file(k, true), issues);
     }
-    await new Promise((resolve, reject) =>
+    await new Promise<void>((resolve, reject) =>
       z
         .generateNodeStream({ streamFiles: true })
         .pipe(fs.createWriteStream(root + "." + ext))
@@ -563,10 +545,12 @@ async function main() {
     );
   } else {
     if (!["x4", "x1a", "pdf"].includes(ext)) throw Error("Unsupported format");
-    if (ext !== "pdf" && (s.reconciliation || []).some((r: any) => !r.resolved))
+    if (ext !== "pdf" && (s.reconciliation || []).some((r: any) => !r.resolved)) {
       throw Error("Resolve source reconciliation before PDF/X export");
-    if (ext !== "pdf" && issues.some((item) => item.severity === "error"))
+    }
+    if (ext !== "pdf" && issues.some((item) => item.severity === "error")) {
       throw Error("Resolve blocking preflight findings before PDF/X export");
+    }
     const pdf = await PDFDocument.create();
     pdf.setTitle(book.title);
     pdf.setCreator("Presswright");
@@ -580,8 +564,7 @@ async function main() {
         !used.has(i)
           ? null
           : pdf.embedFont(b, {
-              subset:
-                !describe(i).permissions.noSubsetting && !fonts[i].tables.cff,
+              subset: !describe(i).permissions.noSubsetting && !fonts[i].tables.cff,
               features: { liga: false, rlig: false },
             }),
       ),
@@ -601,23 +584,19 @@ async function main() {
       page.setBleedBox(0, 0, p.w + bleed * 2, p.h + bleed * 2);
       const spec = s.settings.covers?.[volume];
       const edges = s.settings.bleedEdges || {};
-      const L = edges.left ?? bleed,
-        R = edges.right ?? bleed,
-        T = edges.top ?? bleed,
-        B = edges.bottom ?? bleed;
-      if ([L, R, T, B].some((v) => v < 0 || v > bleed))
+      const L = edges.left ?? bleed;
+      const R = edges.right ?? bleed;
+      const T = edges.top ?? bleed;
+      const B = edges.bottom ?? bleed;
+      if ([L, R, T, B].some((v) => v < 0 || v > bleed)) {
         throw Error("Edge bleed must fit the master bleed");
+      }
       page.setBleedBox(bleed - L, bleed - B, p.w + L + R, p.h + B + T);
       if (s.settings.cropMarks) {
         const pad = 18;
-        page.setMediaBox(
-          -pad,
-          -pad,
-          p.w + 2 * (bleed + pad),
-          p.h + 2 * (bleed + pad),
-        );
-        for (const x of [0, p.w])
-          for (const y of [0, p.h])
+        page.setMediaBox(-pad, -pad, p.w + 2 * (bleed + pad), p.h + 2 * (bleed + pad));
+        for (const x of [0, p.w]) {
+          for (const y of [0, p.h]) {
             for (const side of [true, false]) {
               const point = (n: number) => ({
                 x: x + bleed + (side ? (x ? 1 : -1) * (bleed + n) : 0),
@@ -629,6 +608,8 @@ async function main() {
                 thickness: 0.25,
               });
             }
+          }
+        }
       }
       if (a.component === "mask" && spec?.spot) {
         plate(pdf, page, p, bleed, spec.spot);
@@ -637,8 +618,8 @@ async function main() {
       for (const x of p.ops) {
         const restore = transform(page, x, bleed, p.h);
         try {
-          let X = x.x + bleed,
-            Y = p.h + bleed - x.y;
+          let X = x.x + bleed;
+          const Y = p.h + bleed - x.y;
           if (x.type === "text") {
             const fill =
               s.settings.blackText &&
@@ -651,27 +632,21 @@ async function main() {
               continue;
             }
             const font = faces[x.font];
-            // Preserve the same kern boundaries as the proof with selectable font runs.
-            let run = "",
-              start = X;
+            let run = "";
+            let start = X;
             const chars = Array.from(x.text as string);
             for (let i = 0; i < chars.length; i++) {
-              const ch = chars[i],
-                dx = advance(x.font, ch, chars[i + 1], x.size, x.tracking);
+              const ch = chars[i];
+              const dx = advance(x.font, ch, chars[i + 1], x.size, x.tracking);
               run += ch;
               X += dx;
-              if (
-                i === chars.length - 1 ||
-                Math.abs(dx - advance(x.font, ch, "", x.size)) > 0.001
-              ) {
+              if (i === chars.length - 1 || Math.abs(dx - advance(x.font, ch, "", x.size)) > 0.001) {
                 page.drawText(run, {
                   x: start,
                   y: Y,
                   size: x.size,
                   font,
-                  ...(x.outline
-                    ? { borderWidth: x.outline, borderColor: color(x.color) }
-                    : {}),
+                  ...(x.outline ? { borderWidth: x.outline, borderColor: color(x.color) } : {}),
                   color: fill,
                 });
                 start = X;
@@ -681,7 +656,7 @@ async function main() {
           } else if (x.type === "box") {
             const bg = x.x === 0 && x.y === 0 && x.w === p.w && x.h === p.h;
             if (x.gradient) {
-              for (let i = 0; i < 128; i++)
+              for (let i = 0; i < 128; i++) {
                 page.drawRectangle({
                   x: X,
                   y: Y - (x.h * (i + 1)) / 128,
@@ -690,6 +665,7 @@ async function main() {
                   color: color(shade(x.color, x.gradient, i / 127)),
                   opacity: x.opacity ?? 1,
                 });
+              }
               continue;
             }
             page.drawRectangle({
@@ -701,19 +677,17 @@ async function main() {
               color: color(x.color),
             });
           } else {
-            const path = file(x.asset, true);
-            if (!fs.existsSync(path)) {
+            const imgPath = file(x.asset, true);
+            if (!fs.existsSync(imgPath)) {
               if (ext !== "pdf") throw Error("Missing image " + x.asset);
               continue;
             }
-            if (ext !== "pdf" && path.includes("/proxy/"))
+            if (ext !== "pdf" && imgPath.includes("/proxy/")) {
               throw Error("Production needs original " + x.asset);
-            const original = fs.readFileSync(path);
+            }
+            const original = fs.readFileSync(imgPath);
             const img = await loadImage(original);
-            const scale = Math.max(
-              0.2,
-              Math.min(4.17, img.width / x.w, img.height / x.h),
-            );
+            const scale = Math.max(0.2, Math.min(4.17, img.width / x.w, img.height / x.h));
             const c = createCanvas(
               Math.max(1, Math.round(x.w * scale)),
               Math.max(1, Math.round(x.h * scale)),
@@ -749,17 +723,14 @@ async function main() {
         }
       }
     }
-    const input = root + ".pdf";
-    fs.writeFileSync(input, await pdf.save({ useObjectStreams: false }));
+    const inputPdf = root + ".pdf";
+    fs.writeFileSync(inputPdf, await pdf.save({ useObjectStreams: false }));
     if (handoff) {
-      const bundle = new JSZip(),
-        doc = new JSZip();
+      const bundle = new JSZip();
+      const doc = new JSZip();
       await writeIdml(doc, pages, (k) => file(k, true), issues, bundle);
-      bundle.file(
-        "Layout.idml",
-        await doc.generateAsync({ type: "nodebuffer" }),
-      );
-      bundle.file("Reference.pdf", fs.readFileSync(input));
+      bundle.file("Layout.idml", await doc.generateAsync({ type: "nodebuffer" }));
+      bundle.file("Reference.pdf", fs.readFileSync(inputPdf));
       bundle.file(
         "Review.json",
         JSON.stringify(
@@ -772,32 +743,24 @@ async function main() {
           2,
         ),
       );
-      for (const name of book.fonts || [])
-        if (s.settings.fontRights?.[name]?.redistribute === true)
-          bundle.file(
-            "Document fonts/" + name,
-            fs.readFileSync(job + "/font/" + name),
-          );
-      fs.writeFileSync(
-        root + ".zip",
-        await bundle.generateAsync({ type: "nodebuffer" }),
-      );
+      for (const name of book.fonts || []) {
+        if (s.settings.fontRights?.[name]?.redistribute === true) {
+          bundle.file("Document fonts/" + name, fs.readFileSync(path.join(job, "font", name)));
+        }
+      }
+      fs.writeFileSync(root + ".zip", await bundle.generateAsync({ type: "nodebuffer" }));
       ext = "zip";
     } else if (ext !== "pdf") {
-      const icc =
-        process.env.PRESS_ICC ||
-        "/usr/share/color/icc/ghostscript/default_cmyk.icc";
-      const def =
-        process.env.PRESS_PDFX ||
-        "/usr/share/ghostscript/10.05.1/lib/PDFX_def.ps";
+      const icc = process.env.PRESS_ICC || "/usr/share/color/icc/ghostscript/default_cmyk.icc";
+      const def = process.env.PRESS_PDFX || "/usr/share/ghostscript/10.05.1/lib/PDFX_def.ps";
       const script = fs
         .readFileSync(def, "utf8")
         .replaceAll("ISO Coated sb.icc", icc)
         .replace("CGATS TR001", "Custom")
         .replaceAll("/Title (Title)", "/Title (Presswright)");
       fs.writeFileSync(root + ".ps", script);
-      execFileSync("gs", [
-        "-I" + process.cwd() + "/resources",
+      execFileSync(process.env.PRESS_GS || "gs", [
+        "-I" + path.join(resourceDir, "resources"),
         "-q",
         "-dBATCH",
         "-dNOPAUSE",
@@ -809,22 +772,20 @@ async function main() {
         "-sOutputICCProfile=" + icc,
         "-sOutputFile=" + root + "." + ext + ".pdf",
         root + ".ps",
-        input,
+        inputPdf,
       ]);
       ext += ".pdf";
-      profileHash = createHash("sha256")
-        .update(fs.readFileSync(icc))
-        .digest("hex");
-      if (s.settings.inkLimit)
+      profileHash = createHash("sha256").update(fs.readFileSync(icc)).digest("hex");
+      if (s.settings.inkLimit) {
         ink = await inkCoverage(root + "." + ext, s.settings.inkLimit, icc);
+      }
       issues.push({
-        issues: [
-          "Independent PDF/X check required. Confirm ICC profile and printer settings.",
-        ],
+        issues: ["Independent PDF/X check required. Confirm ICC profile and printer settings."],
       });
     }
   }
-  result({
+
+  return result({
     ink,
     profileHash,
     revision: s.revision,
@@ -839,4 +800,3 @@ async function main() {
     toc,
   });
 }
-await main();

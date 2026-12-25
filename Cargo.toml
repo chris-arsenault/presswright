@@ -1,17 +1,26 @@
 [package]
-name="presswright"
-version="0.1.0"
-edition="2024"
+name = "presswright"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
 [dependencies]
-base64="0.22"
-native-tls="0.2"
-postgres-native-tls="0.5"
-tempfile="3"
-axum="0.8"
-tokio={version="1",features=["full"]}
-serde_json="1"
-tower-http={version="0.6",features=["fs"]}
-uuid={version="1",features=["v4"]}
-tokio-postgres={version="0.7",features=["with-serde_json-1"]}
+anyhow = "1"
+aws-config = "1"
+aws-sdk-lambda = "1"
+aws-sdk-s3 = "1"
+axum = "0.8"
+base64 = "0.22"
+lambda_http = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio-rustls", "json"] }
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.6", features = ["fs"] }
+uuid = { version = "1", features = ["v4"] }
+
 [profile.dev]
-debug=0
+debug = 0

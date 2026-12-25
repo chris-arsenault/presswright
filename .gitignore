@@ -1,6 +1,9 @@
 /dist/
+/dist-worker/
 /target/
 /node_modules/
+/coverage/
+/.ahara-tf-patterns
 .env*
 !.env.example
 /data/
@@ -15,3 +18,5 @@
 *.sql.gz
 *.dump
 __pycache__/
+infrastructure/terraform/.terraform/
+infrastructure/terraform/*.tfstate*

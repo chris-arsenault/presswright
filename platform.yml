@@ -4,5 +4,10 @@ migrations: db/migrations
 stack:
   - rust
   - typescript
+  - terraform
 rust_dir: .
 typescript_dir: .
+rust_artifacts:
+  lambdas:
+    - presswright
+browser_tests: false

@@ -1,14 +1,27 @@
-use super::*;
-use tokio::time::{Duration, sleep, timeout};
-use tokio_postgres::Client;
+use crate::{AppState, store, worker};
+use presswright::{Res, id, key};
+use serde_json::{Value as V, json};
+use sqlx::{PgPool, Row, types::Json};
+use std::collections::HashSet;
+use std::sync::Arc;
 
-pub async fn enqueue(db: &Client, uid: &str, a: &V) -> Res {
+pub async fn enqueue(app: Arc<AppState>, uid: &str, a: &V) -> Res {
     let job = id();
-    if let Some(token) = a["operationKey"].as_str() {
-        if let Some(row)=db.query_opt("select id,request from pw_jobs where publication=$1 and request->>'operationKey'=$2",&[&uid,&token]).await.map_err(store::err)?{
-            if &row.get::<_,V>(1)!=a{return Err("Job key already in use".into())}
-            return Ok(json!({"job":row.get::<_,String>(0),"revision":a["expected"]}))
+    if let Some(token) = a["operationKey"].as_str()
+        && let Some(row) = sqlx::query(
+            "SELECT id, request FROM pw_jobs WHERE publication = $1 AND request->>'operationKey' = $2",
+        )
+        .bind(uid)
+        .bind(token)
+        .fetch_optional(&app.pool)
+        .await
+        .map_err(store::err)?
+    {
+        let existing_req: Json<V> = row.get(1);
+        if &existing_req.0 != a {
+            return Err("Job key already in use".into());
         }
+        return Ok(json!({"job": row.get::<String, _>(0), "revision": a["expected"]}));
     }
     if !matches!(
         key(a, "format")?,
@@ -17,71 +30,83 @@ pub async fn enqueue(db: &Client, uid: &str, a: &V) -> Res {
         return Err("Invalid format".into());
     }
     let rev = a["expected"].as_i64().ok_or("Expected revision required")?;
-    let count=db.execute("insert into pw_jobs(id,publication,rev,request) select $1,id,head,$2 from pw_publications where id=$3 and head=$4",&[&job,a,&uid,&rev]).await.map_err(store::err)?;
-    if count == 0 {
+    let res = sqlx::query(
+        "INSERT INTO pw_jobs(id, publication, rev, request) SELECT $1, id, head, $2 FROM pw_publications WHERE id = $3 AND head = $4",
+    )
+    .bind(&job)
+    .bind(Json(a))
+    .bind(uid)
+    .bind(rev)
+    .execute(&app.pool)
+    .await
+    .map_err(store::err)?;
+    if res.rows_affected() == 0 {
         return Err("Stale revision".into());
     }
-    Ok(json!({"job":job,"revision":rev}))
-}
-pub async fn list(db: &Client, uid: &str) -> Res {
-    let rows=db.query("select id,rev,status,request->>'format',result,created_at::text,request from pw_jobs where publication=$1 order by created_at desc limit 32",&[&uid]).await.map_err(store::err)?;
-    Ok(json!(rows.iter().map(|row|json!({"request":row.get::<_,V>(6),"job":row.get::<_,String>(0),"revision":row.get::<_,i64>(1),"status":row.get::<_,String>(2),"format":row.get::<_,String>(3),"result":row.get::<_,Option<V>>(4),"created":row.get::<_,String>(5)})).collect::<Vec<_>>()))
-}
-async fn next(app: App) -> Result<bool, String> {
-    let db = app.lock().await;
-    let row=db.query_opt("update pw_jobs set status='running',started_at=now() where id=(select id from pw_jobs where status='queued' or (status='running' and started_at<now()-interval '32 minutes') order by created_at for update skip locked limit 1) returning id,publication,rev,request",&[]).await.map_err(store::err)?;
-    let Some(row) = row else { return Ok(false) };
-    let job: String = row.get(0);
-    let uid: String = row.get(1);
-    let rev: i64 = row.get(2);
-    let result = store::read(&db, &uid, Some(rev as u64)).await;
-    drop(db);
-    let result = match result {
-        Ok((book, state)) => timeout(
-            Duration::from_secs(1800),
-            store::render(app.clone(), &uid, "export_edition", row.get(3), book, state),
+    if let Err(err) =
+        worker::dispatch_job(app.clone(), job.clone(), uid.to_string(), rev, a.clone()).await
+    {
+        let _ = sqlx::query(
+            "UPDATE pw_jobs SET status = 'failed', result = $2, finished_at = now() WHERE id = $1",
         )
-        .await
-        .unwrap_or_else(|_| Err("Export exceeded 30 minutes".into())),
-        Err(e) => Err(e),
-    };
-    let (status, data) = match result {
-        Ok(v) => ("complete", v),
-        Err(e) => ("failed", json!({"error":e})),
-    };
-    app.lock()
-        .await
-        .execute(
-            "update pw_jobs set status=$2,result=$3,finished_at=now() where id=$1",
-            &[&job, &status, &data],
-        )
-        .await
-        .map_err(store::err)?;
-    Ok(true)
-}
-pub async fn worker(app: App) {
-    loop {
-        match next(app.clone()).await {
-            Ok(true) => continue,
-            Err(e) => eprintln!("Production queue: {e}"),
-            _ => {}
-        }
-        sleep(Duration::from_secs(2)).await
+        .bind(&job)
+        .bind(Json(json!({"error": err})))
+        .execute(&app.pool)
+        .await;
+        return Err(err);
     }
+    Ok(json!({"job": job, "revision": rev}))
 }
 
-pub async fn freeze(db: &Client, uid: &str, a: &V, s: &V, source: &V) -> Res {
+pub async fn list(pool: &PgPool, uid: &str) -> Res {
+    let rows = sqlx::query(
+        "SELECT id, rev, status, request->>'format', result, created_at::text, request FROM pw_jobs WHERE publication = $1 ORDER BY created_at DESC LIMIT 32",
+    )
+    .bind(uid)
+    .fetch_all(pool)
+    .await
+    .map_err(store::err)?;
+    Ok(json!(
+        rows.iter()
+            .map(|row| {
+                let result: Option<Json<V>> = row.get(4);
+                let request: Json<V> = row.get(6);
+                json!({
+                    "request": request.0,
+                    "job": row.get::<String, _>(0),
+                    "revision": row.get::<i64, _>(1),
+                    "status": row.get::<String, _>(2),
+                    "format": row.get::<String, _>(3),
+                    "result": result.map(|r| r.0),
+                    "created": row.get::<String, _>(5)
+                })
+            })
+            .collect::<Vec<_>>()
+    ))
+}
+
+pub async fn freeze(pool: &PgPool, uid: &str, a: &V, s: &V, source: &V) -> Res {
     let mut items = vec![];
-    let mut interiors = std::collections::HashSet::new();
-    let mut ends = std::collections::HashSet::new();
-    let mut masks = std::collections::HashSet::new();
-    let mut covers = std::collections::HashSet::new();
+    let mut interiors = HashSet::new();
+    let mut ends = HashSet::new();
+    let mut masks = HashSet::new();
+    let mut covers = HashSet::new();
     let count = s["orders"].as_array().unwrap().len();
+    let rev = s["revision"].as_i64().unwrap();
     for job in a["ids"].as_array().ok_or("Supply output job IDs")? {
         let name = job.as_str().ok_or("Invalid job ID")?;
-        let row=db.query_opt("select request,result from pw_jobs where id=$1 and publication=$2 and rev=$3 and status='complete'",&[&name,&uid,&s["revision"].as_i64().unwrap()]).await.map_err(store::err)?.ok_or("Every output must be complete at the requested revision")?;
-        let request: V = row.get(0);
-        let output: V = row.get(1);
+        let row = sqlx::query(
+            "SELECT request, result FROM pw_jobs WHERE id = $1 AND publication = $2 AND rev = $3 AND status = 'complete'",
+        )
+        .bind(name)
+        .bind(uid)
+        .bind(rev)
+        .fetch_optional(pool)
+        .await
+        .map_err(store::err)?
+        .ok_or("Every output must be complete at the requested revision")?;
+        let request: V = row.get::<Json<V>, _>(0).0;
+        let output: V = row.get::<Json<V>, _>(1).0;
         let v = request["volume"].as_u64().unwrap_or(0) as usize;
         if v >= count || request["id"].is_string() || request["ids"].is_array() {
             return Err("Use whole-volume outputs".into());
@@ -101,7 +126,16 @@ pub async fn freeze(db: &Client, uid: &str, a: &V, s: &V, source: &V) -> Res {
                 covers.insert(v);
             }
         }
-        items.push(json!({"job":name,"volume":v,"request":request,"ink":output["ink"],"profileHash":output["profileHash"],"sha256":key(&output,"sha256")?,"url":output["url"],"pages":output["pages"]}));
+        items.push(json!({
+            "job": name,
+            "volume": v,
+            "request": request,
+            "ink": output["ink"],
+            "profileHash": output["profileHash"],
+            "sha256": key(&output, "sha256")?,
+            "url": output["url"],
+            "pages": output["pages"]
+        }));
     }
     for v in 0..count {
         if !interiors.contains(&v) {
@@ -127,7 +161,12 @@ pub async fn freeze(db: &Client, uid: &str, a: &V, s: &V, source: &V) -> Res {
     {
         return Err("Finish open reviews first".into());
     }
-    Ok(
-        json!({"revision":s["revision"],"source":source["sha"],"supplier":key(a,"label")?,"author":a["author"],"evidence":key(a,"body")?,"outputs":items}),
-    )
+    Ok(json!({
+        "revision": s["revision"],
+        "source": source["sha"],
+        "supplier": key(a, "label")?,
+        "author": a["author"],
+        "evidence": key(a, "body")?,
+        "outputs": items
+    }))
 }

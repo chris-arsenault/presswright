@@ -1,31 +1,26 @@
 # Presswright
 
-React and Vite proof review, Rust HTTP and MCP service, shared TypeScript composition for the browser and headless Node workers. An installation starts with an empty publication list. PostgreSQL is required. No publication is bundled, auto-imported, or selected by a global default.
+React and Vite proof review, native serverless Rust HTTP/MCP Lambda, and shared TypeScript composition for the browser and headless Node.js Lambda worker. An installation starts with an empty publication list. PostgreSQL is required. No publication is bundled, auto-imported, or selected by a global default.
 
 ## Local development
 
-Use a dedicated PostgreSQL 16 database, Node 24 with npm, stable Rust supporting edition 2024, and OpenSSL development libraries. Set DATABASE_URL in the process environment. Do not put credentials in the repository. For example, from an account with a local PostgreSQL server and permission to create development databases, run the following.
+Use Docker for local PostgreSQL 16 (`make db`), Node 24 with pnpm 10.29.3, and stable Rust supporting edition 2024. Do not put credentials in the repository.
 
 ```sh
-createdb presswright
-export DATABASE_URL="postgresql://localhost/presswright?sslmode=disable"
-npm ci
-npm run build
-PRESS_MIGRATE=1 cargo run
+pnpm install --frozen-lockfile
+make dev
 ```
 
-Local authentication follows the configured PostgreSQL credentials. After creating the schema, cargo run is sufficient. Use http://127.0.0.1:3610 and connect a Streamable HTTP MCP client to http://127.0.0.1:3610/mcp. npm run dev starts Vite with an API proxy. Run from the project root. Node is required for headless work even with the frontend prebuilt.
-
-Local mode binds to loopback and assumes a trusted development machine. Hosted mode requires the gateway described below. One installation is a shared studio for its authorized editors.
+`make dev` starts local PostgreSQL on `127.0.0.1:55428`, builds the SPA (`dist/`) and worker bundle (`dist-worker/index.mjs` and `dist-worker/worker.zip`), builds the Rust server, and serves on `http://127.0.0.1:3610` with Streamable HTTP MCP at `http://127.0.0.1:3610/mcp`. `pnpm run dev` starts Vite with an API proxy.
 
 ## Database and content boundary
 
-For RDS provision an application database and role. Supply DATABASE_URL through runtime configuration, use a DNS endpoint and set PGSSLROOTCERT to the absolute path of the RDS CA bundle. Non-loopback connections require TLS with server certificate verification. The connector supports require mode. Run db/migrations/002.sql and 003.sql in order with the migration role before starting the application. Migration 001 is a legacy prototype table. The application ignores that unscoped table because it cannot safely infer which publication owns those revisions. No AWS infrastructure or credentials are included.
+In Ahara, database creation, role provisioning, and migrations (`db/migrations/002.sql` through `004.sql`) are managed by `db-migrate` / the shared `run-migrations` CI action against the shared RDS PostgreSQL 16 instance with `VerifyFull` TLS using `certs/rds-global-bundle.pem`.
 
-* pw_publications stores publication identity and the active revision pointer.
-* pw_sources stores immutable versioned manuscript snapshots keyed by publication and source stamp.
-* pw_revisions binds an edition state to an exact source snapshot. State includes volume order, templates, overrides, pending source proposals, review threads and history. Edits check the head and save atomically.
-* pw_assets tracks publication-scoped artwork, proxies and custom fonts. pw_proofs tracks generated output by revision. Binary data can live in PostgreSQL or private S3. The worker uses a private temporary directory for the selected assets and output and removes it when the job completes. Static defaults include only product fonts and the PDF conversion character map.
+* `pw_publications` stores publication identity and the active revision pointer.
+* `pw_sources` stores immutable versioned manuscript snapshots keyed by publication and source stamp.
+* `pw_revisions` binds an edition state to an exact source snapshot. State includes volume order, templates, overrides, pending source proposals, review threads and history. Edits check the head and save atomically.
+* `pw_assets` tracks publication-scoped artwork, proxies and custom fonts. `pw_proofs` tracks generated output by revision. In Lambda, binary data lives in the private S3 bucket (`ASSET_BUCKET`) with SHA-256 verification and 120-second presigned GET URLs. Locally without `ASSET_BUCKET`, binaries fall back to `bytea`. Static defaults include only product fonts and the PDF conversion character map.
 
 Keep source packages, external assets, test databases and generated publications outside the project root. Never copy them to public, dist, Git or a source archive. Run git archive HEAD for a source-only deliverable. The test suite generates transient values without reading or writing a manuscript.
 
@@ -82,41 +77,17 @@ Install Ghostscript with PDFX_def.ps for PDF/X-4 and PDF/X-1a. Set PRESS_PDFX to
 
 IDML handoff includes spreads, positioned line frames, text stories, process swatches and embedded rendered images. Test in InDesign before relying on it. Install the corresponding licensed fonts. Archive output contains the full manuscript snapshot, edition state, diagnostics, selected output assets, permitted custom fonts and a checksum manifest. Handle archives as private content. The proofing engine targets Latin-script books. Advanced type uses positioned vector outlines with a searchable text layer in the PDF. Test the exact font and language before production. Bidirectional paragraphs and complex-script line breaking are outside this implementation. The handoff format bundles editable IDML with linked renditions, font requirements, a reference PDF and a conversion report. Custom font binaries require explicit redistribution permission.
 
-## Hosted Ahara configuration
+## Hosted Ahara configuration (Native Serverless Lambda)
 
-The hosted target is a long-running container behind a private HTTPS ingress. This keeps the renderer, print utilities and background job consumer available across requests. Build with docker build -t presswright . and publish only port 3611 to the ingress. Keep port 3610 private to the process namespace. The included gateway supplies runtime configuration and verifies bearer tokens. Register the exact origin with a trailing slash as an Ahara web client login and logout redirect.
+Presswright deploys purely serverlessly on Ahara with zero Fargate or persistent containers:
 
-* Set APP_BASE_URL to the HTTPS origin without a trailing slash. Configure AUTH_ISSUER, AUTH_DOMAIN (hostname only), COGNITO_CLIENT_ID and PRESS_ACCOUNTS (comma-separated permitted subject IDs). Use the shared Cognito web client with authorization code and PKCE.
-* For hosted MCP bearer authentication provide AGENT_ISSUER and AGENT_JWKS. Audience is the exact origin followed by /mcp. Include the permitted subjects in PRESS_ACCOUNTS. The gateway advertises protected resource metadata. API-key exchange must be supplied by the platform if used.
-* Provide DATABASE_URL and a mounted PGSSLROOTCERT. Apply schema migrations through the platform. The project descriptor and rollback SQL are included. No cloud registrations, DNS, networking, certificate or RDS changes are applied by a local build.
-* Supply the adapter and printer variables above if needed. Use private temporary storage sized for selected originals and output. Do not bake credentials or publications into the image.
+* **Frontend**: Static Vite SPA on S3 + CloudFront (`presswright.ahara.io`) via `ahara-tf-patterns/modules/website`.
+* **API & MCP Lambda**: Native Rust `provided.al2023` Lambda (`target/lambda/presswright/bootstrap`) behind the shared ALB (`api.presswright.ahara.io`) and CloudFront edge via `ahara-tf-patterns/modules/alb-api` and `modules/edge`. ALB `jwt-validation` enforces Cognito web tokens, CIMD agent tokens (`/mcp`), and Ahara API keys.
+* **Composition & Export Worker Lambda**: Native Node.js 24.x ZIP Lambda (`dist-worker/worker.zip`) via `ahara-tf-patterns/modules/lambda` (3008 MB memory, 4096 MB `/tmp`, 15-minute timeout). Synchronous layout/proof/preflight requests invoke it via `RequestResponse`; `queue_export` dispatches async `Event` invocations that update `pw_jobs` directly in RDS and store outputs in S3 (`ASSET_BUCKET`).
+* **Yarnomancy integration**: Native Rust HTTP client (`YARN_API`, optional `YARN_TOKEN`) — no Python subprocess.
 
 ## Checks
 
-Run npm test, npm run typecheck and cargo build --locked. With the service running, python3 scripts/smoke.py checks discovery. Pass an explicit publication UUID to the smoke script to create a proof in a disposable database.
+Run `make ci` (composition tests, Rust unit tests, `cargo fmt`, `cargo clippy`, ESLint, TypeScript, and Terraform format checks). Build the Lambda artifact with `make lambda`.
 
-For repeatable integration checks, start a separate disposable local instance and run PRESS_DISPOSABLE=1 npm run test:studio. This creates two random publications and generated test images in that database. It exercises the MCP endpoint, alternative layouts, shared leaves, undo and redo, review concurrency, crop restoration, design locks and PDF generation. No publication material is loaded from disk.
-
-
-## Working through the design
-
-See SPEC-COVERAGE.md for the implementation map and AGENTS.md for the agent contract. In Adjust, expand Page layers and use Check headless parity to compare the current page with the server. Drag a printed note while in Adjust to see the new exclusion and leader. Choose Place note to commit or Cancel to discard. Use Reading for an unmarked proof. In Art, use arrow keys inside the candidate strip, Enter to commit and Escape to cancel. The split preview compares the source crop and grade.
-
-To use signed staging, set PRESS_STAGING_BUCKET in the gateway and supply the AWS region and runtime role. Grant get, put and delete for pending objects, expire abandoned objects, and allow GET and PUT with Content-Type from the exact web origin in bucket CORS. Successful transfers are ingested into the same publication asset store as local uploads. Asset payloads are capped at 48 MB. For remote packages the bridge accepts an authenticated response with manifest_url and sha256. It fetches the signed S3 object without forwarding upstream credentials.
-
-For an extended disposable test, set PRESS_TEST_GS=1 and PRESS_ICC in both the server and test environment in addition to PRESS_DISPOSABLE=1. Use a test profile that permits the synthetic pages. This exercises both PDF/X job modes, raster inspection, separations, sampled coverage and the release record.
-
-## Hosted storage and execution
-
-Set PRESS_OBJECT_BUCKET identically on the API and worker for persistent private storage. Grant GetObject and PutObject on presswright/* and allow GET from the exact studio origin in CORS. Object keys include publication, kind and SHA-256. Internal reads verify the digest. Browser read URLs expire after 120 seconds. Without this setting new binaries use bytea. Existing inline rows remain readable. Apply migration 004 before use. Its rollback refuses to discard references until the bytes have been restored to PostgreSQL.
-
-PRESS_STAGING_BUCKET is separate temporary transport for uploads and large browser requests and responses. Use a short expiry policy there only. Serve the studio with the gateway on the same origin. For a separately hosted static build supply the matching dist/config.js settings.
-
-For an API-only Lambda image with an organization-pinned Lambda Web Adapter, build both images from the project root.
-
-```sh
-docker build -t presswright:runtime .
-docker build -f Dockerfile.lambda --build-arg PRESS_IMAGE=presswright:runtime --build-arg ADAPTER_IMAGE="$PINNED_ADAPTER_IMAGE" -t presswright:api .
-```
-
-The wrapper sets PRESS_API_ONLY=1. Run the regular image separately with that flag unset for background jobs against the same RDS database and private objects. The adapter build and AWS environment have not been tested here.
+For repeatable integration checks against disposable PostgreSQL, start local Postgres (`make db`), run the server, and execute `PRESS_DISPOSABLE=1 pnpm run test:studio`. No publication material is loaded from disk.

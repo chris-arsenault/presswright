@@ -1,11 +1,12 @@
-use super::*;
+use crate::{id, key, merge};
+use serde_json::{Value as V, json};
 use std::collections::HashSet;
 
 pub fn apply(s: &mut V, docs: &V, a: &V) -> Result<(), String> {
     let prior = s.clone();
     for p in ["settings", "templates"] {
         if a[p].is_object() {
-            merge(&mut s[p], &a[p])
+            merge(&mut s[p], &a[p]);
         }
     }
     if let Some(orders) = a.get("orders") {
@@ -29,7 +30,7 @@ pub fn apply(s: &mut V, docs: &V, a: &V) -> Result<(), String> {
         s["orders"] = orders.clone();
     }
     if let Some(labels) = a.get("volumes") {
-        s["volumes"] = labels.clone()
+        s["volumes"] = labels.clone();
     }
     if s["volumes"].as_array().is_none_or(|v| {
         v.len() != s["orders"].as_array().unwrap().len()
@@ -56,7 +57,7 @@ pub fn apply(s: &mut V, docs: &V, a: &V) -> Result<(), String> {
             {
                 s["design"][d]["review"] = json!("Draft");
             }
-            merge(&mut s["design"][d], &c["patch"])
+            merge(&mut s["design"][d], &c["patch"]);
         }
         if let Some(to) = c.get("before") {
             let orders = s["orders"].as_array_mut().unwrap();
@@ -91,10 +92,10 @@ pub fn apply(s: &mut V, docs: &V, a: &V) -> Result<(), String> {
                 continue;
             }
             let parent = key(at, "document")?;
-            let flow = |id: &str| {
-                s["design"][id]["structure"]
+            let flow = |doc_id: &str| {
+                s["design"][doc_id]["structure"]
                     .as_str()
-                    .or(docs[id]["structure"].as_str())
+                    .or(docs[doc_id]["structure"].as_str())
                     == Some("flow")
             };
             if flow(k)
@@ -108,17 +109,19 @@ pub fn apply(s: &mut V, docs: &V, a: &V) -> Result<(), String> {
             }
         }
     }
-    for (id, d) in docs.as_object().unwrap() {
+    for (doc_id, d) in docs.as_object().unwrap() {
         let resolved = |state: &V| {
-            let mut effective =
-                json!({"w":504,"h":684,"margin":49,"gutter":0,"size":11.8,"leading":1.5,"bleed":9});
-            let design = &state["design"][id];
+            let mut effective = json!({
+                "w": 504, "h": 684, "margin": 49, "gutter": 0,
+                "size": 11.8, "leading": 1.5, "bleed": 9
+            });
+            let design = &state["design"][doc_id];
             let group = d["group_id"].as_str().or(d["group"].as_str()).unwrap_or("");
             let volume = state["orders"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .position(|l| l.as_array().unwrap().iter().any(|k| k == id))
+                .position(|l| l.as_array().unwrap().iter().any(|k| k == doc_id))
                 .unwrap_or(0)
                 .to_string();
             for item in [
@@ -149,28 +152,31 @@ pub fn apply(s: &mut V, docs: &V, a: &V) -> Result<(), String> {
                             | "index"
                             | "contents"
                             | "ppi"
+                            | "inkLimit"
+                            | "blackText"
+                            | "synonyms"
                     ) {
-                        effective[k] = v.clone()
+                        effective[k] = v.clone();
                     }
                 }
             }
             effective
         };
         let effective = resolved(s);
-        let was_locked = prior["design"][id]["locked"] == true;
-        let approved = prior["design"][id]["review"] == "Approved";
+        let was_locked = prior["design"][doc_id]["locked"] == true;
+        let approved = prior["design"][doc_id]["review"] == "Approved";
         if (was_locked || approved) && effective != resolved(&prior) {
-            if was_locked && s["design"][id]["locked"] == true {
-                return Err(format!("Shared changes would modify locked work {id}"));
+            if was_locked && s["design"][doc_id]["locked"] == true {
+                return Err(format!("Shared changes would modify locked work {doc_id}"));
             }
             if approved
-                && s["design"][id]["review"] == "Approved"
+                && s["design"][doc_id]["review"] == "Approved"
                 && !a["changes"].as_array().is_some_and(|v| {
                     v.iter()
-                        .any(|c| c["id"] == *id && c["patch"]["review"] == "Approved")
+                        .any(|c| c["id"] == *doc_id && c["patch"]["review"] == "Approved")
                 })
             {
-                s["design"][id]["review"] = json!("Draft");
+                s["design"][doc_id]["review"] = json!("Draft");
             }
         }
         for frame in effective["placements"]
@@ -179,8 +185,8 @@ pub fn apply(s: &mut V, docs: &V, a: &V) -> Result<(), String> {
             .flatten()
             .map(|(_, v)| v)
         {
-            if let Some(path) = frame.get("contour") {
-                if path.as_array().is_none_or(|points| {
+            if let Some(path) = frame.get("contour")
+                && path.as_array().is_none_or(|points| {
                     !(3..=512).contains(&points.len())
                         || points.iter().any(|p| {
                             p.as_array().is_none_or(|xy| {
@@ -190,9 +196,9 @@ pub fn apply(s: &mut V, docs: &V, a: &V) -> Result<(), String> {
                                     })
                             })
                         })
-                }) {
-                    return Err("A frame contour requires normalized x,y point pairs".into());
-                }
+                })
+            {
+                return Err("A frame contour requires normalized x,y point pairs".into());
             }
         }
         let num = |k: &str| effective[k].as_f64().unwrap_or(-1.);
@@ -207,13 +213,19 @@ pub fn apply(s: &mut V, docs: &V, a: &V) -> Result<(), String> {
             || num("size") * num("leading") >= num("h") / 3.
             || !(0.0..=100.).contains(&num("bleed"))
         {
-            return Err(format!("Invalid geometry for {id}"));
+            return Err(format!("Invalid geometry for {doc_id}"));
         }
     }
     for change in a["changes"].as_array().into_iter().flatten() {
         if change["patch"]["review"] == "Approved" {
             let k = key(change, "id")?;
-            s["approvals"][k] = json!({"revision":s["revision"].as_u64().unwrap_or(0)+1,"author":a["author"],"scope":"occurrence","design":s["design"][k],"source":docs[k]["page_id"]});
+            s["approvals"][k] = json!({
+                "revision": s["revision"].as_u64().unwrap_or(0) + 1,
+                "author": a["author"],
+                "scope": "occurrence",
+                "design": s["design"][k],
+                "source": docs[k]["page_id"]
+            });
         }
     }
     let config = &s["settings"];
@@ -232,7 +244,7 @@ pub fn reconcile(old: &V, new: &V, s: &mut V) -> V {
     let mut migrated = vec![];
     let mut issues = vec![];
     let mut report = |k: &str, reason: String| {
-        issues.push(json!({"key":id(),"id":k,"reason":reason,"stamp":new["sha"]}))
+        issues.push(json!({"key": id(), "id": k, "reason": reason, "stamp": new["sha"]}));
     };
     let next = &new["docs"];
     for (k, doc) in old["docs"].as_object().unwrap() {
@@ -276,7 +288,7 @@ pub fn reconcile(old: &V, new: &V, s: &mut V) -> V {
                         candidates = parts
                             .iter()
                             .filter(|p| p["body"].as_str().unwrap_or("").contains(&quote))
-                            .collect()
+                            .collect();
                     }
                 }
                 if candidates.len() != 1 {
@@ -292,24 +304,24 @@ pub fn reconcile(old: &V, new: &V, s: &mut V) -> V {
                     let offset = text.find(&quote).unwrap();
                     let start = text[..offset].encode_utf16().count();
                     target["start"] = json!(start);
-                    target["end"] = json!(start + quote.encode_utf16().count())
+                    target["end"] = json!(start + quote.encode_utf16().count());
                 }
                 target[field] = candidates[0]["id"].clone();
                 if field == "part" {
-                    target["part_id"] = target[field].clone()
+                    target["part_id"] = target[field].clone();
                 }
             }
             if target["note"].is_string() {
                 missing |= !next[k]["notes"]
                     .as_array()
-                    .is_some_and(|v| v.iter().any(|n| n["id"] == target["note"]))
+                    .is_some_and(|v| v.iter().any(|n| n["id"] == target["note"]));
             }
             if target["region"].is_array()
                 && target["part"].is_null()
                 && target["note"].is_null()
                 && target["slot"].is_null()
             {
-                missing = true
+                missing = true;
             }
             thread["unresolved"] = if missing {
                 json!("Check location against original proof")
@@ -344,12 +356,12 @@ pub fn reconcile(old: &V, new: &V, s: &mut V) -> V {
             }
             let local = &mut s["design"][k];
             if local["parts"][to].is_null() && local["parts"][from].is_object() {
-                let old = local["parts"]
+                let old_override = local["parts"]
                     .as_object_mut()
                     .unwrap()
                     .remove(from)
                     .unwrap();
-                local["parts"][to] = old;
+                local["parts"][to] = old_override;
             }
             for kind in ["notes", "placements"] {
                 for item in local[kind]
@@ -359,15 +371,15 @@ pub fn reconcile(old: &V, new: &V, s: &mut V) -> V {
                     .map(|(_, v)| v)
                 {
                     if item["anchorPart"] == from {
-                        item["anchorPart"] = json!(to)
+                        item["anchorPart"] = json!(to);
                     }
                 }
             }
-            migrated.push(json!({"id":k,"from":from,"to":to}))
+            migrated.push(json!({"id": k, "from": from, "to": to}));
         }
         for (_, proposal) in s["proposals"].as_object().into_iter().flatten() {
             if proposal["id"] == *k && !parts.iter().any(|p| p == &proposal["part"]) {
-                report(k, "Concurrent copy-fit proposal requires comparison".into())
+                report(k, "Concurrent copy-fit proposal requires comparison".into());
             }
         }
         if next.get(k).is_none() {
@@ -378,7 +390,7 @@ pub fn reconcile(old: &V, new: &V, s: &mut V) -> V {
             continue;
         }
         if doc["page_id"] != next[k]["page_id"] {
-            report(k, "Placement now references a different page".into())
+            report(k, "Placement now references a different page".into());
         }
         for field in ["parts", "notes", "slots"] {
             for part in doc[field].as_array().unwrap() {
@@ -391,30 +403,32 @@ pub fn reconcile(old: &V, new: &V, s: &mut V) -> V {
                 if field == "parts" && migrated.iter().any(|m| m["id"] == *k && m["from"] == pid) {
                     continue;
                 }
-                if after.is_none() {
-                    report(k, format!("Removed {field} binding {pid}"))
-                } else if field == "parts"
-                    && after.unwrap()["body"] != part["body"]
-                    && s["design"][k]["parts"][pid]["letters"].is_object()
-                {
-                    report(k, format!("Review character adjustments on {pid}"))
+                if let Some(next_part) = after {
+                    if field == "parts"
+                        && next_part["body"] != part["body"]
+                        && s["design"][k]["parts"][pid]["letters"].is_object()
+                    {
+                        report(k, format!("Review character adjustments on {pid}"));
+                    }
+                } else {
+                    report(k, format!("Removed {field} binding {pid}"));
                 }
             }
         }
         s["design"][k]["review"] = json!("Draft");
         if next[k]["group"] != doc["group"] {
-            report(k, "Source grouping changed. Check print position".into())
+            report(k, "Source grouping changed. Check print position".into());
         }
     }
     let follow = s["orders"] == old["orders"] && s["volumes"] == old["volumes"];
     if follow {
         s["orders"] = new["orders"].clone();
-        s["volumes"] = new["volumes"].clone()
+        s["volumes"] = new["volumes"].clone();
     } else {
         for list in s["orders"].as_array_mut().unwrap() {
             list.as_array_mut()
                 .unwrap()
-                .retain(|x| next.get(x.as_str().unwrap()).is_some())
+                .retain(|x| next.get(x.as_str().unwrap()).is_some());
         }
     }
     for list in new["orders"].as_array().unwrap() {
@@ -426,7 +440,7 @@ pub fn reconcile(old: &V, new: &V, s: &mut V) -> V {
                     let orders = s["orders"].as_array_mut().unwrap();
                     let v = (next[k]["volume"].as_u64().unwrap() as usize).min(orders.len() - 1);
                     orders[v].as_array_mut().unwrap().push(item.clone());
-                    report(k, "New document appended. Confirm position".into())
+                    report(k, "New document appended. Confirm position".into());
                 }
             }
         }
@@ -444,27 +458,104 @@ pub fn reconcile(old: &V, new: &V, s: &mut V) -> V {
             );
         }
     }
-    for (key, design) in s["design"].as_object_mut().unwrap() {
-        if let Some(parent) = design["insertAfter"]["document"].as_str() {
-            if !next[parent]["parts"].as_array().is_some_and(|parts| {
+    for (doc_key, design) in s["design"].as_object_mut().unwrap() {
+        if let Some(parent) = design["insertAfter"]["document"].as_str()
+            && !next[parent]["parts"].as_array().is_some_and(|parts| {
                 parts
                     .iter()
                     .any(|p| p["id"] == design["insertAfter"]["part"])
-            }) {
-                report(
-                    key,
-                    format!("Detached narrative anchor {}", design["insertAfter"]),
-                );
-                design["insertAfter"] = V::Null;
-            }
+            })
+        {
+            report(
+                doc_key,
+                format!("Detached narrative anchor {}", design["insertAfter"]),
+            );
+            design["insertAfter"] = V::Null;
         }
     }
     if !s["reconciliation"].is_array() {
-        s["reconciliation"] = json!([])
+        s["reconciliation"] = json!([]);
     }
     s["reconciliation"]
         .as_array_mut()
         .unwrap()
         .extend(issues.clone());
-    json!({"changed":changes,"invalidated":invalidated,"migrations":migrated,"findings":issues,"source":new["sha"]})
+    json!({
+        "changed": changes,
+        "invalidated": invalidated,
+        "migrations": migrated,
+        "findings": issues,
+        "source": new["sha"]
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::normalize_package;
+
+    fn sample_book(part_id: &str, body: &str, lineage: Option<V>) -> V {
+        let mut doc = json!({
+            "title": "Chapter",
+            "parts": [{"id": part_id, "body": body}]
+        });
+        if let Some(l) = lineage {
+            doc["lineage"] = l;
+        }
+        normalize_package(json!({
+            "title": "Book",
+            "sha": format!("sha-{part_id}"),
+            "orders": [["d1"]],
+            "docs": {"d1": doc}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn apply_enforces_locked_work_against_shared_changes() {
+        let book = sample_book("p1", "Hello", None);
+        let mut state = json!({
+            "revision": 0,
+            "design": {"d1": {"locked": true}},
+            "threads": [],
+            "templates": {},
+            "settings": {},
+            "orders": [["d1"]],
+            "volumes": ["Volume 1"],
+            "history": [],
+            "proposals": {}
+        });
+        let err = apply(
+            &mut state,
+            &book["docs"],
+            &json!({"settings": {"volumeStyles": {"0": {"size": 16}}}}),
+        )
+        .unwrap_err();
+        assert!(err.contains("locked"));
+    }
+
+    #[test]
+    fn reconcile_migrates_exact_lineage_and_thread_target() {
+        let old = sample_book("p1", "Hello world", None);
+        let new = sample_book(
+            "p2",
+            "Hello world",
+            Some(json!([{"from": "p1", "to": "p2"}])),
+        );
+        let mut state = json!({
+            "revision": 1,
+            "design": {"d1": {"parts": {"p1": {"tracking": 1.2}}}},
+            "threads": [{"finding": "f1", "id": "d1", "target": {"part": "p1", "quote": "Hello"}, "status": "open", "replies": []}],
+            "templates": {},
+            "settings": {},
+            "orders": [["d1"]],
+            "volumes": ["Volume 1"],
+            "history": [],
+            "proposals": {}
+        });
+        let receipt = reconcile(&old, &new, &mut state);
+        assert_eq!(receipt["migrations"][0]["to"], json!("p2"));
+        assert_eq!(state["design"]["d1"]["parts"]["p2"]["tracking"], json!(1.2));
+        assert_eq!(state["threads"][0]["currentTarget"]["part"], json!("p2"));
+    }
 }

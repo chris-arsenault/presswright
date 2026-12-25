@@ -1,46 +1,56 @@
+use anyhow::{Result, ensure};
 use axum::{
-    Json, Router,
-    extract::{DefaultBodyLimit, Path, State},
-    http::StatusCode,
-    response::IntoResponse,
+    Extension, Json, Router,
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
+    http::{HeaderValue, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use presswright::{Res, edition, id, key, merge, normalize_package, valid_name, yarnomancy};
+use serde::Deserialize;
 use serde_json::{Value as V, json};
-use std::{fs, process::Stdio, sync::Arc};
-use tokio::{io::AsyncWriteExt, sync::Mutex};
+use sha2::{Digest, Sha256};
+use sqlx::{PgPool, Row, types::Json as SqlJson};
+use std::{env, net::Ipv4Addr, sync::Arc};
 use tower_http::services::ServeDir;
-use uuid::Uuid;
+
 mod alternatives;
-mod edition;
 mod jobs;
 mod objects;
 mod store;
-type App = Arc<Mutex<tokio_postgres::Client>>;
-type Res = Result<V, String>;
-fn id() -> String {
-    Uuid::new_v4().to_string()
+mod worker;
+
+pub struct AppState {
+    pub pool: PgPool,
+    pub s3: Option<(aws_sdk_s3::Client, String)>,
+    pub lambda: Option<(aws_sdk_lambda::Client, String)>,
+    pub origin: Option<HeaderValue>,
+    pub bind: Ipv4Addr,
 }
-fn key<'a>(v: &'a V, k: &str) -> Result<&'a str, String> {
-    v[k].as_str()
-        .filter(|s| !s.is_empty())
-        .ok_or(format!("Missing {k}"))
-}
-fn merge(v: &mut V, p: &V) {
-    if let Some(m) = p.as_object() {
-        if !v.is_object() {
-            *v = json!({})
-        }
-        for (k, x) in m {
-            if x.is_null() {
-                v.as_object_mut().unwrap().remove(k);
-            } else {
-                merge(&mut v[k], x)
-            }
-        }
-    } else {
-        *v = p.clone()
+pub type Shared = Arc<AppState>;
+
+#[derive(Clone)]
+struct Actor(Option<String>);
+
+fn ahara_account(req: &Request) -> Option<String> {
+    let jwt = req.headers().get(header::AUTHORIZATION)?.to_str().ok()?;
+    let claims: V =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(jwt.split('.').nth(1)?).ok()?).ok()?;
+    let sub = claims["sub"].as_str()?.trim();
+    if sub.is_empty() {
+        return None;
     }
+    Some(
+        claims["username"]
+            .as_str()
+            .filter(|x| !x.trim().is_empty())
+            .unwrap_or(sub)
+            .to_owned(),
+    )
 }
+
 fn catalog() -> V {
     let mut tools = vec![];
     for (name, desc, required) in [
@@ -116,7 +126,7 @@ fn catalog() -> V {
         ),
         (
             "sync_manuscript",
-            "Use configured Yarnomancy adapter. action pull or push, proposal ID for push.",
+            "Use configured Yarnomancy API. action pull or push, proposal ID for push.",
             "expected action",
         ),
         (
@@ -176,7 +186,7 @@ fn catalog() -> V {
         ),
         (
             "fetch_art",
-            "Fetch one referenced asset through the configured Yarnomancy adapter.",
+            "Fetch one referenced asset through the configured Yarnomancy API.",
             "asset",
         ),
         (
@@ -312,89 +322,72 @@ fn catalog() -> V {
         ("read_history", "Recent revisions and labels.", ""),
     ] {
         let mut props =
-            json!({"publication":{"type":"string","description":"Publication ID from studio"}});
+            json!({"publication": {"type": "string", "description": "Publication ID from studio"}});
         if matches!(name, "create_publication" | "refresh_package") {
-            props["package"] = json!({"type":"object"});
-            props["edition"] = json!({"type":"string"});
+            props["package"] = json!({"type": "object"});
+            props["edition"] = json!({"type": "string"});
         }
         let mut fields = required.split_whitespace().collect::<Vec<_>>();
         if !matches!(
             name,
             "create_publication" | "studio" | "read_review_findings"
         ) {
-            fields.push("publication")
+            fields.push("publication");
         }
-        for k in "id stamp job layer note before operationKey change body status author quote query alternative binding component asset slot part finding last round format action proposal label proof".split_whitespace(){props[k]=json!({"type":"string"})}
+        for k in "id stamp job layer note before operationKey change body status author quote query alternative binding component asset slot part finding last round format action proposal label proof".split_whitespace() {
+            props[k] = json!({"type": "string"});
+        }
         for k in ["volume", "expected", "revision", "page"] {
-            props[k] = json!({"type":"integer"})
+            props[k] = json!({"type": "integer"});
         }
         for k in ["settings", "templates", "target", "patch"] {
-            props[k] = json!({"type":"object"})
+            props[k] = json!({"type": "object"});
         }
         props["orders"] =
-            json!({"type":"array","items":{"type":"array","items":{"type":"string"}}});
+            json!({"type": "array", "items": {"type": "array", "items": {"type": "string"}}});
         for k in ["changes", "ids", "assets", "volumes"] {
-            props[k] =
-                json!({"type":"array","items":{"type":if k!="changes"{"string"}else{"object"}}})
+            props[k] = json!({"type": "array", "items": {"type": if k != "changes" { "string" } else { "object" }}});
         }
-        props["preview"] = json!({"type":"boolean"});
-        tools.push(json!({"name":name,"description":desc,"inputSchema":{"type":"object","properties":props,"required":fields}}))
+        props["preview"] = json!({"type": "boolean"});
+        tools.push(json!({"name": name, "description": desc, "inputSchema": {"type": "object", "properties": props, "required": fields}}));
     }
     json!(tools)
 }
-async fn process(command: &str, args: &[&str], input: V) -> Res {
-    let mut ch = tokio::process::Command::new(command)
-        .kill_on_drop(true)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    ch.stdin
-        .take()
-        .unwrap()
-        .write_all(input.to_string().as_bytes())
-        .await
-        .map_err(|e| e.to_string())?;
-    let o = ch.wait_with_output().await.map_err(|e| e.to_string())?;
-    if !o.status.success() {
-        return Err(String::from_utf8_lossy(&o.stderr)
-            .chars()
-            .take(700)
-            .collect());
-    }
-    serde_json::from_slice(&o.stdout).map_err(|e| e.to_string())
+
+fn args_digest(op: &str, a: &V) -> String {
+    let raw = serde_json::to_vec(&json!([op, a])).unwrap_or_default();
+    yarnomancy::hex(&Sha256::digest(raw))
 }
-async fn run(app: App, op: &str, mut a: V) -> Res {
+
+async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
     if !a.is_object() {
         return Err("Expected an argument object".into());
     }
-    if let Ok(actor) = ACTOR.try_with(Clone::clone) {
-        a["author"] = json!(actor)
+    if let Some(account) = actor.0 {
+        a["author"] = json!(account);
     }
     let op = match op {
         "read_edition" => "state",
         "configure_edition" | "define_template" => "apply_change_set",
         "define_style" => {
             let name = key(&a, "label")?.to_owned();
-            a["settings"] = json!({"paragraphStyles":{(name):a["patch"]}});
+            a["settings"] = json!({"paragraphStyles": {(name): a["patch"]}});
             "apply_change_set"
         }
         "apply_template" | "place_note" | "select_artwork" | "move_occurrence" => {
-            let mut change = json!({"id":key(&a,"id")?});
+            let mut change = json!({"id": key(&a, "id")?});
             if op == "move_occurrence" {
                 change["before"] = a["before"].clone();
-                change["volume"] = a["volume"].clone()
+                change["volume"] = a["volume"].clone();
             } else {
                 change["patch"] = match op {
-                    "apply_template" => json!({"template":key(&a,"label")?}),
-                    "place_note" => json!({"notes":{(key(&a,"note")?):a["patch"]}}),
+                    "apply_template" => json!({"template": key(&a, "label")?}),
+                    "place_note" => json!({"notes": {(key(&a, "note")?): a["patch"]}}),
                     _ => match a["slot"].as_str().unwrap_or("lead") {
-                        "lead" => json!({"image":key(&a,"asset")?}),
-                        slot => json!({"images":{(slot):key(&a,"asset")?}}),
+                        "lead" => json!({"image": key(&a, "asset")?}),
+                        slot => json!({"images": {(slot): key(&a, "asset")?}}),
                     },
-                }
+                };
             }
             a["changes"] = json!([change]);
             "apply_change_set"
@@ -405,23 +398,27 @@ async fn run(app: App, op: &str, mut a: V) -> Res {
         let mut package = a["package"].clone();
         if package.is_null() {
             let edition = key(&a, "edition")?;
-            let bin = std::env::var("YARN_ADAPTER")
-                .map_err(|_| "Configure YARN_ADAPTER or supply a manuscript package")?;
-            package = process(&bin, &[], json!({"action":"pull","edition":edition})).await?;
+            package = yarnomancy::pull(edition).await?;
             package["edition"] = json!(edition);
         }
-        let mut db = app.lock().await;
-        return store::create(&mut db, package).await;
+        return store::create(&app.pool, package).await;
     }
-    let mut db = app.lock().await;
     if op == "studio" && a["publication"].is_null() {
-        return store::library(&db).await;
+        return store::library(&app.pool).await;
     }
     if op == "read_review_findings" {
-        let rows=db.query("select p.id,r.state from pw_publications p join pw_revisions r on (p.id,p.head)=(r.publication,r.rev) where ($1::text is null or p.id=$1)",&[&a["publication"].as_str()]).await.map_err(store::err)?;
+        let rows = sqlx::query(
+            "SELECT p.id, r.state FROM pw_publications p \
+             JOIN pw_revisions r ON (p.id, p.head) = (r.publication, r.rev) \
+             WHERE ($1::text IS NULL OR p.id = $1)",
+        )
+        .bind(a["publication"].as_str())
+        .fetch_all(&app.pool)
+        .await
+        .map_err(store::err)?;
         let mut items = vec![];
         for row in rows {
-            let state: V = row.get(1);
+            let state: V = row.get::<SqlJson<V>, _>(1).0;
             for t in state["threads"].as_array().into_iter().flatten() {
                 let vol = state["orders"]
                     .as_array()
@@ -435,10 +432,10 @@ async fn run(app: App, op: &str, mut a: V) -> Res {
                     && (a["volume"].is_null() || a["volume"] == json!(vol))
                 {
                     let mut x = t.clone();
-                    x["publication"] = json!(row.get::<_, String>(0));
+                    x["publication"] = json!(row.get::<String, _>(0));
                     x["volume"] = json!(vol);
                     x["revision"] = state["revision"].clone();
-                    items.push(x)
+                    items.push(x);
                 }
             }
         }
@@ -446,81 +443,11 @@ async fn run(app: App, op: &str, mut a: V) -> Res {
     }
     let uid = key(&a, "publication")?;
     if op == "inspect_output" {
-        let row=db.query_opt("select result->>'url',rev from pw_jobs where publication=$1 and id=$2 and status='complete'",&[&uid,&key(&a,"job")?]).await.map_err(store::err)?.ok_or("Unknown output")?;
-        let path: String = row.get(0);
-        if !path.ends_with(".pdf") {
-            return Err("Select a PDF job".into());
-        }
-        let proof_row = db
-            .query_one(
-                "select bytes,object_key from pw_proofs where publication=$1 and filename=$2",
-                &[&uid, &path.trim_start_matches("/proofs/")],
-            )
-            .await
-            .map_err(store::err)?;
-        let bytes = objects::read(&proof_row, 0).await?;
-        let page = a["page"].as_u64().unwrap_or(0).min(999999) + 1;
-        let tmp = tempfile::tempdir().map_err(store::err)?;
-        let input = tmp.path().join("input.pdf");
-        fs::write(&input, bytes).map_err(store::err)?;
-        let mode = a["action"].as_str().unwrap_or("color");
-        let mut cmd = tokio::process::Command::new("gs");
-        cmd.current_dir(tmp.path()).args([
-            "-dSAFER",
-            "-dBATCH",
-            "-dNOPAUSE",
-            "-q",
-            "-r120",
-            "-dUseTrimBox",
-            &format!("-dFirstPage={page}"),
-            &format!("-dLastPage={page}"),
-        ]);
-        let sep = mode == "separations";
-        if mode == "proof" {
-            let profile = std::env::var("PRESS_ICC").map_err(|_| "Set PRESS_ICC")?;
-            cmd.arg(format!("-sProofProfile={profile}"));
-        }
-        cmd.arg(if sep {
-            "-sDEVICE=tiffsep"
-        } else if mode == "gray" {
-            "-sDEVICE=pnggray"
-        } else {
-            "-sDEVICE=png16m"
-        })
-        .arg(if sep {
-            "-sOutputFile=out.tif"
-        } else {
-            "-sOutputFile=out.png"
-        })
-        .arg(input);
-        if !cmd.output().await.map_err(store::err)?.status.success() {
-            return Err("Failed to rasterize output".into());
-        }
-        let mut urls = vec![];
-        for f in fs::read_dir(tmp.path()).map_err(store::err)? {
-            let f = f.map_err(store::err)?;
-            let name = f.file_name().to_string_lossy().into_owned();
-            if !name.starts_with("out") {
-                continue;
-            }
-            let file = format!("{}.{}", id(), if sep { "tif" } else { "png" });
-            let (data, object) =
-                objects::encode(uid, "proofs", fs::read(f.path()).map_err(store::err)?).await?;
-            db.execute(
-                "insert into pw_proofs(filename,publication,rev,bytes,object_key) values($1,$2,$3,$4,$5)",
-                &[&file, &uid, &row.get::<_, i64>(1), &data,&object],
-            )
-            .await
-            .map_err(store::err)?;
-            urls.push(json!({"name":name,"url":format!("/proofs/{file}")}))
-        }
-        if urls.is_empty() {
-            return Err("No such PDF page".into());
-        }
-        return Ok(json!({"files":urls,"page":page,"revision":row.get::<_,i64>(1)}));
+        let _ = key(&a, "job")?;
+        return worker::invoke_sync(&app, uid, "inspect_output", a.clone(), None, None).await;
     }
     if op == "read_jobs" {
-        return jobs::list(&db, uid).await;
+        return jobs::list(&app.pool, uid).await;
     }
     if a["alternative"].is_string()
         && !matches!(
@@ -548,26 +475,50 @@ async fn run(app: App, op: &str, mut a: V) -> Res {
         );
     }
     if op == "state" && a["alternative"].is_string() {
-        let (book, mut s) = store::read(&db, uid, None).await?;
+        let (book, mut s) = store::read(&app.pool, uid, None).await?;
         if s["volumes"].is_null() {
-            s["volumes"] = book["volumes"].clone()
+            s["volumes"] = book["volumes"].clone();
         }
-        return alternatives::open(&db, uid, &s, &book, key(&a, "alternative")?, false).await;
+        return alternatives::open(&app.pool, uid, &s, &book, key(&a, "alternative")?, false).await;
     }
     if op == "queue_export" {
-        return jobs::enqueue(&db, uid, &a).await;
+        return jobs::enqueue(app.clone(), uid, &a).await;
     }
     if op == "list_assets" {
-        let rows=db.query("select asset,variant,mime from pw_assets where publication=$1 order by asset,variant",&[&uid]).await.map_err(store::err)?;
-        return Ok(json!(rows.iter().map(|r|json!({"id":r.get::<_,String>(0),"variant":r.get::<_,String>(1),"mime":r.get::<_,String>(2)})).collect::<Vec<_>>()));
+        let rows = sqlx::query(
+            "SELECT asset, variant, mime FROM pw_assets WHERE publication = $1 ORDER BY asset, variant",
+        )
+        .bind(uid)
+        .fetch_all(&app.pool)
+        .await
+        .map_err(store::err)?;
+        return Ok(json!(
+            rows.iter()
+                .map(|r| json!({
+                    "id": r.get::<String, _>(0),
+                    "variant": r.get::<String, _>(1),
+                    "mime": r.get::<String, _>(2)
+                }))
+                .collect::<Vec<_>>()
+        ));
     }
     if matches!(op, "studio" | "state" | "read_history") {
-        let r=db.query_opt("select p.title, r.stamp, r.state, b.manuscript->'volumes' from pw_publications p join pw_revisions r on (r.publication,r.rev)=(p.id,p.head) join pw_sources b on (b.publication,b.stamp)=(r.publication,r.stamp) where p.id=$1",&[&uid]).await.map_err(store::err)?.ok_or("Unknown publication")?;
-        let s: V = r.get(2);
+        let r = sqlx::query(
+            "SELECT p.title, r.stamp, r.state, b.manuscript->'volumes' FROM pw_publications p \
+             JOIN pw_revisions r ON (r.publication, r.rev) = (p.id, p.head) \
+             JOIN pw_sources b ON (b.publication, b.stamp) = (r.publication, r.stamp) \
+             WHERE p.id = $1",
+        )
+        .bind(uid)
+        .fetch_optional(&app.pool)
+        .await
+        .map_err(store::err)?
+        .ok_or("Unknown publication")?;
+        let s: V = r.get::<SqlJson<V>, _>(2).0;
         let labels = if s["volumes"].is_array() {
             s["volumes"].clone()
         } else {
-            r.get::<_, V>(3)
+            r.get::<SqlJson<V>, _>(3).0
         };
         if op == "state" {
             return Ok(s);
@@ -575,9 +526,18 @@ async fn run(app: App, op: &str, mut a: V) -> Res {
         if op == "read_history" {
             return Ok(s["history"].clone());
         }
-        return Ok(
-            json!({"publication":uid,"title":r.get::<_,String>(0),"source":r.get::<_,String>(1),"volumes":labels,"reconciliation":s["reconciliation"],"revision":s["revision"],"settings":s["settings"],"proposals":s["proposals"],"ready":s["threads"].as_array().unwrap().iter().filter(|t|t["status"]=="ready").count(),"open":s["threads"].as_array().unwrap().iter().filter(|t|t["status"]=="open").count()}),
-        );
+        return Ok(json!({
+            "publication": uid,
+            "title": r.get::<String, _>(0),
+            "source": r.get::<String, _>(1),
+            "volumes": labels,
+            "reconciliation": s["reconciliation"],
+            "revision": s["revision"],
+            "settings": s["settings"],
+            "proposals": s["proposals"],
+            "ready": s["threads"].as_array().unwrap().iter().filter(|t| t["status"] == "ready").count(),
+            "open": s["threads"].as_array().unwrap().iter().filter(|t| t["status"] == "open").count()
+        }));
     }
     let read_rev = if matches!(
         op,
@@ -592,16 +552,17 @@ async fn run(app: App, op: &str, mut a: V) -> Res {
     } else {
         None
     };
-    let (mut source, mut s) = store::read(&db, uid, read_rev).await?;
+    let (mut source, mut s) = store::read(&app.pool, uid, read_rev).await?;
     if s["volumes"].is_null() {
-        s["volumes"] = source["volumes"].clone()
+        s["volumes"] = source["volumes"].clone();
     }
     let rev = s["revision"].as_u64().unwrap();
     if op == "list_alternatives" {
-        return Ok(json!({"revision":rev,"alternatives":s["alternatives"]}));
+        return Ok(json!({"revision": rev, "alternatives": s["alternatives"]}));
     }
-    if let Some(name) = a["alternative"].as_str() {
-        if matches!(
+    let mut alt_state = false;
+    if let Some(name) = a["alternative"].as_str()
+        && matches!(
             op,
             "read_layout"
                 | "inspect_typography"
@@ -612,9 +573,10 @@ async fn run(app: App, op: &str, mut a: V) -> Res {
                 | "render_contact_sheet"
                 | "preflight"
                 | "audition_art"
-        ) {
-            s = alternatives::open(&db, uid, &s, &source, name, false).await?;
-        }
+        )
+    {
+        s = alternatives::open(&app.pool, uid, &s, &source, name, false).await?;
+        alt_state = true;
     }
     let k = a["id"].as_str().unwrap_or("");
     let docs = &source["docs"];
@@ -626,9 +588,8 @@ async fn run(app: App, op: &str, mut a: V) -> Res {
     }
     match op {
         "fetch_art" => {
-            use base64::Engine;
             let asset = key(&a, "asset")?;
-            if !store::valid_name(asset)
+            if !valid_name(asset)
                 || !docs
                     .as_object()
                     .unwrap()
@@ -637,33 +598,26 @@ async fn run(app: App, op: &str, mut a: V) -> Res {
             {
                 return Err("Unknown source artwork".into());
             }
-            let bin = std::env::var("YARN_ADAPTER").map_err(|_| "Configure YARN_ADAPTER")?;
-            let edition = key(&source, "edition")?;
-            drop(db);
-            let data = process(
-                &bin,
-                &[],
-                json!({"action":"asset","asset":asset,"edition":edition}),
-            )
-            .await?;
-            let mime = key(&data, "mime")?;
-            if !matches!(mime, "image/jpeg" | "image/png" | "image/webp") {
+            let _ = key(&source, "edition")?;
+            let (mime, raw) = yarnomancy::fetch_asset(asset).await?;
+            if !matches!(mime.as_str(), "image/jpeg" | "image/png" | "image/webp") {
                 return Err("Unsupported image".into());
             }
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(key(&data, "data")?)
-                .map_err(store::err)?;
-            let (bytes, object) = objects::encode(uid, "assets", bytes).await?;
-            let added = app
-                .lock()
-                .await
-                .execute(
-                    "insert into pw_assets(publication,asset,variant,mime,bytes,object_key) values($1,$2,'art',$3,$4,$5) on conflict do nothing",
-                    &[&uid, &asset, &mime, &bytes,&object],
-                )
-                .await
-                .map_err(store::err)?;
-            return Ok(json!({"asset":asset,"added":added}));
+            let (bytes, object) = objects::encode(&app, uid, "assets", raw).await?;
+            let added = sqlx::query(
+                "INSERT INTO pw_assets(publication, asset, variant, mime, bytes, object_key) \
+                 VALUES($1, $2, 'art', $3, $4, $5) ON CONFLICT DO NOTHING",
+            )
+            .bind(uid)
+            .bind(asset)
+            .bind(&mime)
+            .bind(bytes)
+            .bind(object)
+            .execute(&app.pool)
+            .await
+            .map_err(store::err)?
+            .rows_affected();
+            return Ok(json!({"asset": asset, "added": added}));
         }
         "preview_copyfit" => {
             let (part, body) = (key(&a, "part")?, key(&a, "body")?);
@@ -676,21 +630,24 @@ async fn run(app: App, op: &str, mut a: V) -> Res {
                 .or(docs[k]["page_id"].as_str())
                 .map(String::from);
             let mut affected = vec![];
-            for (id, doc) in source["docs"].as_object_mut().unwrap() {
+            for (doc_id, doc) in source["docs"].as_object_mut().unwrap() {
                 let same_page = page.is_some() && doc["page_id"] == json!(page);
                 for p in doc["parts"].as_array_mut().unwrap() {
                     if p["id"] == part
-                        && (id == k || same_page || (page.is_some() && p["page_id"] == json!(page)))
+                        && (doc_id == k
+                            || same_page
+                            || (page.is_some() && p["page_id"] == json!(page)))
                     {
                         p["body"] = json!(body);
-                        affected.push(id.clone())
+                        affected.push(doc_id.clone());
                     }
                 }
             }
-            drop(db);
             let mut args = a.clone();
             args["preview"] = json!(true);
-            let mut proof = store::render(app, uid, "render_spread", args, source, s).await?;
+            let mut proof =
+                worker::invoke_sync(&app, uid, "render_spread", args, Some(source), Some(s))
+                    .await?;
             proof["affected"] = json!(affected);
             return Ok(proof);
         }
@@ -712,11 +669,19 @@ async fn run(app: App, op: &str, mut a: V) -> Res {
                         && (x["status"] == "open" || x["status"] == "ready")
                 })
                 .collect::<Vec<_>>();
-            return Ok(
-                json!({"revision":rev,"stamp":source["sha"],"design":s["design"][k],"template":s["templates"][docs[k]["kind"].as_str().unwrap()],"before":pos.checked_sub(1).and_then(|i|list.get(i)),"after":list.get(pos+1),"threads":threads,"reconciliation":s["reconciliation"],"instructions":"Read document and layout. Render draft with preview_change_set. Commit using apply_change_set with expected revision, verify the proof, then reply using the latest thread token."}),
-            );
+            return Ok(json!({
+                "revision": rev,
+                "stamp": source["sha"],
+                "design": s["design"][k],
+                "template": s["templates"][docs[k]["kind"].as_str().unwrap()],
+                "before": pos.checked_sub(1).and_then(|i| list.get(i)),
+                "after": list.get(pos + 1),
+                "threads": threads,
+                "reconciliation": s["reconciliation"],
+                "instructions": "Read document and layout. Render draft with preview_change_set. Commit using apply_change_set with expected revision, verify the proof, then reply using the latest thread token."
+            }));
         }
-        "open_publication" => return Ok(json!({"book":source,"state":s})),
+        "open_publication" => return Ok(json!({"book": source, "state": s})),
         "book" => return Ok(source),
         "list_documents" => {
             let mut r = vec![];
@@ -732,16 +697,31 @@ async fn run(app: App, op: &str, mut a: V) -> Res {
                         .to_lowercase()
                         .contains(&a["query"].as_str().unwrap_or("").to_lowercase())
                     {
-                        r.push(json!({"id":x,"title":d["title"],"volume":vol,"group":d["group"],"kind":d["kind"],"locked":s["design"][x.as_str().unwrap()]["locked"],"review":s["design"][x.as_str().unwrap()]["review"],"notes":d["notes"].as_array().unwrap().len(),"slots":d["slots"].as_array().unwrap().len()}))
+                        r.push(json!({
+                            "id": x,
+                            "title": d["title"],
+                            "volume": vol,
+                            "group": d["group"],
+                            "kind": d["kind"],
+                            "locked": s["design"][x.as_str().unwrap()]["locked"],
+                            "review": s["design"][x.as_str().unwrap()]["review"],
+                            "notes": d["notes"].as_array().unwrap().len(),
+                            "slots": d["slots"].as_array().unwrap().len()
+                        }));
                     }
                 }
             }
             return Ok(json!(r));
         }
         "read_document" => {
-            return Ok(
-                json!({"source":docs[key(&a,"id")?],"design":s["design"][k],"settings":s["settings"],"templates":s["templates"],"revision":rev,"fields":"font, size, leading, margin, paper, ink, background, template, notes.{noteId}.mode (margin, facing, end, inline, overlay, free, foot, hidden), start (any, continuous, recto, verso), align, grid, indent, gap, extent, placements.{slot}.{wrap,anchorPart,contour,clearance}, normalized contour xy pairs, features, axes, frame.{assetId} or slotFrames.{slotId}.{assetId} with zoom,x,y,hue,brightness,contrast,saturate, image, wrap, height, parts.{partId}.{size,align,tracking,letters}, layers[], locked"}),
-            );
+            return Ok(json!({
+                "source": docs[key(&a, "id")?],
+                "design": s["design"][k],
+                "settings": s["settings"],
+                "templates": s["templates"],
+                "revision": rev,
+                "fields": "font, size, leading, margin, paper, ink, background, template, notes.{noteId}.mode (margin, facing, end, inline, overlay, free, foot, hidden), start (any, continuous, recto, verso), align, grid, indent, gap, extent, placements.{slot}.{wrap,anchorPart,contour,clearance}, normalized contour xy pairs, features, axes, frame.{assetId} or slotFrames.{slotId}.{assetId} with zoom,x,y,hue,brightness,contrast,saturate, image, wrap, height, parts.{partId}.{size,align,tracking,letters}, layers[], locked"
+            }));
         }
         "rank_templates"
         | "inspect_typography"
@@ -752,15 +732,20 @@ async fn run(app: App, op: &str, mut a: V) -> Res {
         | "preflight"
         | "audition_art"
         | "export_edition" => {
-            drop(db);
-            return store::render(app, uid, op, a.clone(), source, s).await;
+            let state_override = if alt_state { Some(s) } else { None };
+            let mut args = a.clone();
+            args["revision"] = json!(rev);
+            return worker::invoke_sync(&app, uid, op, args, None, state_override).await;
         }
         _ => {}
     }
     let token = a["operationKey"].as_str().unwrap_or("").to_owned();
+    let digest = args_digest(op, &a);
     if !token.is_empty() && !s["receipts"][&token].is_null() {
         let saved = &s["receipts"][&token];
-        if saved["args"] != a || saved["operation"] != op {
+        let matches = saved["digest"].as_str() == Some(digest.as_str())
+            || (saved["args"] == a && saved["operation"] == op);
+        if !matches {
             return Err("Operation key reused for different request".into());
         }
         return Ok(saved["result"].clone());
@@ -772,39 +757,42 @@ async fn run(app: App, op: &str, mut a: V) -> Res {
     if op == "comment_on_layout" && !k.is_empty() {
         let target = &a["target"];
         let reviewed = if let Some(branch) = target["alternative"].as_str() {
-            alternatives::open(&db, uid, &s, &source, branch, false).await?
+            Some(alternatives::open(&app.pool, uid, &s, &source, branch, false).await?)
         } else {
-            s.clone()
+            None
         };
-        drop(db);
-        let args = json!({"id":k,"page":target["page"].as_u64().unwrap_or(0),"target":target});
-        let proof = store::render(
-            app.clone(),
-            uid,
-            "render_spread",
-            args,
-            source.clone(),
-            reviewed,
-        )
-        .await?;
+        let args = json!({
+            "id": k,
+            "page": target["page"].as_u64().unwrap_or(0),
+            "target": target,
+            "revision": rev
+        });
+        let proof = worker::invoke_sync(&app, uid, "render_spread", args, None, reviewed).await?;
         original_proof = proof["url"].clone();
-        db = app.lock().await;
     }
     let mut receipt = json!({});
     let mut book = None;
     match op {
         "freeze_release" => {
             let rid = id();
-            s["releases"][&rid] = jobs::freeze(&db, uid, &a, &s, &source).await?;
-            receipt["release"] = json!(rid)
+            s["releases"][&rid] = jobs::freeze(&app.pool, uid, &a, &s, &source).await?;
+            receipt["release"] = json!(rid);
         }
         "propose_source" => {
             if !matches!(key(&a, "action")?, "note" | "artwork" | "sequence") {
                 return Err("Unsupported proposal".into());
             }
             let pid = id();
-            s["pendingSource"][&pid] = json!({"id":k,"action":a["action"],"body":key(&a,"body")?,"target":a["target"],"source":source["sha"],"status":"pending","author":a["author"]});
-            receipt["proposal"] = json!(pid)
+            s["pendingSource"][&pid] = json!({
+                "id": k,
+                "action": a["action"],
+                "body": key(&a, "body")?,
+                "target": a["target"],
+                "source": source["sha"],
+                "status": "pending",
+                "author": a["author"]
+            });
+            receipt["proposal"] = json!(pid);
         }
         "edit_container" => {
             fn edit(v: &mut V, name: &str, patch: &V) -> bool {
@@ -826,7 +814,7 @@ async fn run(app: App, op: &str, mut a: V) -> Res {
             edition::apply(
                 &mut s,
                 docs,
-                &json!({"changes":[{"id":k,"patch":{"layers":layers}}]}),
+                &json!({"changes": [{"id": k, "patch": {"layers": layers}}]}),
             )?;
             if a["preview"] == true {
                 return Ok(s);
@@ -846,7 +834,19 @@ async fn run(app: App, op: &str, mut a: V) -> Res {
             }
             let ts = s["threads"].as_array_mut().unwrap();
             if op == "comment_on_layout" {
-                ts.insert(0,json!({"finding":id(),"id":k,"round":a["round"],"target":a["target"],"originalProof":original_proof,"at":rev,"replies":[],"status":"open"}))
+                ts.insert(
+                    0,
+                    json!({
+                        "finding": id(),
+                        "id": k,
+                        "round": a["round"],
+                        "target": a["target"],
+                        "originalProof": original_proof,
+                        "at": rev,
+                        "replies": [],
+                        "status": "open"
+                    }),
+                );
             }
             let t = if op == "comment_on_layout" {
                 &mut ts[0]
@@ -871,16 +871,30 @@ async fn run(app: App, op: &str, mut a: V) -> Res {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_millis() as u64;
-            t["replies"].as_array_mut().unwrap().push(json!({"id":last,"timestamp":now,"author":a["author"].as_str().unwrap_or("Agent"),"body":key(&a,"body")?,"proof":a["proof"],"change":a["change"],"status":status,"at":rev}));
-            receipt = json!({"last":last,"finding":t["finding"]});
+            t["replies"].as_array_mut().unwrap().push(json!({
+                "id": last,
+                "timestamp": now,
+                "author": a["author"].as_str().unwrap_or("Agent"),
+                "body": key(&a, "body")?,
+                "proof": a["proof"],
+                "change": a["change"],
+                "status": status,
+                "at": rev
+            }));
+            receipt = json!({"last": last, "finding": t["finding"]});
         }
         "create_alternative" => {
             let name = id();
             let step = alternatives::patch(&a);
             let mut test = s.clone();
             edition::apply(&mut test, docs, &step)?;
-            s["alternatives"][&name] = json!({"base":rev,"label":key(&a,"label")?,"author":a["author"],"steps":if step==json!({}){json!([])}else{json!([step])}});
-            receipt = json!({"alternative":name})
+            s["alternatives"][&name] = json!({
+                "base": rev,
+                "label": key(&a, "label")?,
+                "author": a["author"],
+                "steps": if step == json!({}) { json!([]) } else { json!([step]) }
+            });
+            receipt = json!({"alternative": name});
         }
         "edit_alternative"
         | "rebase_alternative"
@@ -891,22 +905,28 @@ async fn run(app: App, op: &str, mut a: V) -> Res {
                 if s["alternatives"].get(name).is_none() {
                     return Err("Unknown alternative".into());
                 }
-                s["alternatives"][name]["base"] = json!(rev)
+                s["alternatives"][name]["base"] = json!(rev);
             }
             if op != "discard_alternative" {
-                let mut proposal =
-                    alternatives::open(&db, uid, &s, &source, name, op == "accept_alternative")
-                        .await?;
+                let mut proposal = alternatives::open(
+                    &app.pool,
+                    uid,
+                    &s,
+                    &source,
+                    name,
+                    op == "accept_alternative",
+                )
+                .await?;
                 if op == "edit_alternative" {
                     let step = alternatives::patch(&a);
                     edition::apply(&mut proposal, docs, &step)?;
                     s["alternatives"][name]["steps"]
                         .as_array_mut()
                         .unwrap()
-                        .push(step)
+                        .push(step);
                 }
                 if op == "accept_alternative" {
-                    alternatives::copy_layout(&mut s, &proposal)
+                    alternatives::copy_layout(&mut s, &proposal);
                 }
             }
             if matches!(op, "discard_alternative" | "accept_alternative") {
@@ -915,14 +935,15 @@ async fn run(app: App, op: &str, mut a: V) -> Res {
                     .and_then(|m| m.remove(name))
                     .ok_or("Unknown alternative")?;
             }
-            receipt = json!({"alternative":name})
+            receipt = json!({"alternative": name});
         }
         "undo_layout" | "redo_layout" => {
-            receipt = alternatives::restore(&db, uid, &mut s, &source, op == "undo_layout").await?
+            receipt =
+                alternatives::restore(&app.pool, uid, &mut s, &source, op == "undo_layout").await?;
         }
         "layout_impact" => {
             let mut draft = if let Some(name) = a["alternative"].as_str() {
-                alternatives::open(&db, uid, &s, &source, name, false).await?
+                alternatives::open(&app.pool, uid, &s, &source, name, false).await?
             } else {
                 s.clone()
             };
@@ -930,29 +951,34 @@ async fn run(app: App, op: &str, mut a: V) -> Res {
             let mut input = a.clone();
             input["baseline"] = json!({});
             alternatives::copy_layout(&mut input["baseline"], &s);
-            drop(db);
-            return store::render(app, uid, op, input, source, draft).await;
+            return worker::invoke_sync(&app, uid, op, input, None, Some(draft)).await;
         }
         "compare_composition" => {
             let mut draft = s.clone();
             edition::apply(&mut draft, docs, &a)?;
             let mut before = a.clone();
             before["preview"] = json!(false);
+            before["revision"] = json!(rev);
             let mut after = a.clone();
             after["preview"] = json!(true);
-            drop(db);
+            after["revision"] = json!(rev);
             let mut old =
-                store::render(app.clone(), uid, "render_spread", before, source.clone(), s).await?;
-            let mut new = store::render(app, uid, "render_spread", after, source, draft).await?;
+                worker::invoke_sync(&app, uid, "render_spread", before, None, None).await?;
+            let mut new =
+                worker::invoke_sync(&app, uid, "render_spread", after, None, Some(draft)).await?;
             let png = old.as_object_mut().unwrap().remove("png");
             let png2 = new.as_object_mut().unwrap().remove("png");
-            return Ok(
-                json!({"delta":new["total"].as_i64().unwrap()-old["total"].as_i64().unwrap(),"before":old,"after":new,"png":png,"png2":png2}),
-            );
+            return Ok(json!({
+                "delta": new["total"].as_i64().unwrap() - old["total"].as_i64().unwrap(),
+                "before": old,
+                "after": new,
+                "png": png,
+                "png2": png2
+            }));
         }
         "apply_change_set" | "preview_change_set" => {
-            if let Some(ids) = a["ids"].as_array() {
-                if a["settings"].is_object()
+            if let Some(ids) = a["ids"].as_array()
+                && (a["settings"].is_object()
                     || a["templates"].is_object()
                     || a["orders"].is_array()
                     || a["volumes"].is_array()
@@ -960,17 +986,16 @@ async fn run(app: App, op: &str, mut a: V) -> Res {
                         .as_array()
                         .into_iter()
                         .flatten()
-                        .any(|change| !ids.contains(&change["id"]))
-                {
-                    return Err("Change extends outside declared occurrence scope".into());
-                }
+                        .any(|change| !ids.contains(&change["id"])))
+            {
+                return Err("Change extends outside declared occurrence scope".into());
             }
             edition::apply(&mut s, docs, &a)?;
             if op == "preview_change_set" {
-                drop(db);
                 let mut args = a.clone();
                 args["preview"] = json!(true);
-                return store::render(app, uid, op, args, source, s).await;
+                args["revision"] = json!(rev);
+                return worker::invoke_sync(&app, uid, op, args, None, Some(s)).await;
             }
             if a["preview"] == true {
                 return Ok(s);
@@ -981,10 +1006,10 @@ async fn run(app: App, op: &str, mut a: V) -> Res {
                 .as_array_mut()
                 .and_then(|items| items.iter_mut().find(|x| x["key"] == a["binding"]))
                 .ok_or("Unknown binding")?;
-            item["resolved"] = json!(true)
+            item["resolved"] = json!(true);
         }
         "refresh_package" => {
-            let b = store::normalize(a["package"].clone())?;
+            let b = normalize_package(a["package"].clone())?;
             if source["edition"] != b["edition"] {
                 return Err("Source edition differs".into());
             }
@@ -995,14 +1020,13 @@ async fn run(app: App, op: &str, mut a: V) -> Res {
             alternatives::copy_layout(&mut baseline, &s);
             receipt = edition::reconcile(&source, &b, &mut s);
             if a["preview"] != false {
-                drop(db);
-                let preview = store::render(
-                    app,
+                let preview = worker::invoke_sync(
+                    &app,
                     uid,
                     "layout_impact",
-                    json!({"baseline":baseline,"original":source}),
-                    b,
-                    s,
+                    json!({"baseline": baseline, "original": source}),
+                    Some(b),
+                    Some(s),
                 )
                 .await;
                 match preview {
@@ -1014,34 +1038,36 @@ async fn run(app: App, op: &str, mut a: V) -> Res {
             if a["stamp"].is_string() && a["stamp"] != b["sha"] {
                 return Err("Source advanced after preview".into());
             }
-            book = Some(b)
+            book = Some(b);
         }
         "register_font" => {
             let name = key(&a, "asset")?;
             if !name.to_lowercase().ends_with(".ttf") && !name.to_lowercase().ends_with(".otf") {
                 return Err("Select a TTF or OTF".into());
             }
-            db.query_one(
-                "select 1 from pw_assets where publication=$1 and asset=$2 and variant='font'",
-                &[&uid, &name],
+            sqlx::query(
+                "SELECT 1 FROM pw_assets WHERE publication = $1 AND asset = $2 AND variant = 'font'",
             )
+            .bind(uid)
+            .bind(name)
+            .fetch_one(&app.pool)
             .await
             .map_err(store::err)?;
             if !s["fonts"].is_array() {
-                s["fonts"] = json!([])
+                s["fonts"] = json!([]);
             }
             if !s["fonts"].as_array().unwrap().contains(&a["asset"]) {
-                s["fonts"].as_array_mut().unwrap().push(json!(name))
+                s["fonts"].as_array_mut().unwrap().push(json!(name));
             }
         }
         "restore_document" => {
-            let key = key(&a, "id")?;
+            let doc_key = key(&a, "id")?;
             let r = a["revision"].as_u64().ok_or("revision required")?;
-            if s["design"][key]["locked"] == true {
+            if s["design"][doc_key]["locked"] == true {
                 return Err("Unlock before restoring".into());
             }
-            let (_, old) = store::read(&db, uid, Some(r)).await?;
-            s["design"][key] = old["design"][key].clone()
+            let (_, old) = store::read(&app.pool, uid, Some(r)).await?;
+            s["design"][doc_key] = old["design"][doc_key].clone();
         }
         "discard_copyfit" => {
             s["proposals"]
@@ -1060,41 +1086,54 @@ async fn run(app: App, op: &str, mut a: V) -> Res {
             let proposal = id();
             receipt["proposal"] = json!(proposal);
             s["proposals"][proposal] =
-                json!({"id":k,"source":source["sha"],"part":part,"body":key(&a,"body")?})
+                json!({"id": k, "source": source["sha"], "part": part, "body": key(&a, "body")?});
         }
         "sync_manuscript" => {
-            let bin = std::env::var("YARN_ADAPTER")
-                .map_err(|_| "Configure YARN_ADAPTER for the versioned print package")?;
             let act = key(&a, "action")?;
-            let mut input = json!({"action":act,"actor":a["author"],"source":source["sha"],"edition":key(&source,"edition")?});
+            let edition_id = key(&source, "edition")?;
             if act == "push" && a["preview"] == true {
                 return Err("Use stage_copyfit to preview edits".into());
             }
-            if act == "push" {
+            let mut b = if act == "push" {
                 let p = key(&a, "proposal")?;
                 if s["proposals"][p]["source"] != source["sha"] {
                     return Err("Outdated proposal".into());
                 }
-                input["proposal"] = s["proposals"][p].clone();
+                let proposal = s["proposals"][p].clone();
                 s["proposals"].as_object_mut().unwrap().remove(p);
-            } else if act != "pull" {
-                return Err("Invalid sync action".into());
-            }
-            let mut b = store::normalize(process(&bin, &[], input.clone()).await?)?;
-            if act == "push" {
-                let proposal = &input["proposal"];
-                let doc = key(proposal, "id")?;
-                if !b["docs"][doc]["parts"].as_array().is_some_and(|parts| {
-                    parts.iter().any(|p| {
-                        p["id"] == proposal["part"]["id"]
-                            && p["page_id"] == proposal["part"]["page_id"]
-                            && p["body"] == proposal["body"]
+                let pulled = yarnomancy::push(
+                    edition_id,
+                    key(&source, "sha")?,
+                    &proposal,
+                    a["author"].as_str().unwrap_or("editor"),
+                )
+                .await?;
+                let normalized = normalize_package(pulled)?;
+                let doc = key(&proposal, "id")?;
+                if !normalized["docs"][doc]["parts"]
+                    .as_array()
+                    .is_some_and(|parts| {
+                        parts.iter().any(|part| {
+                            part["id"] == proposal["part"]["id"]
+                                && part["page_id"] == proposal["part"]["page_id"]
+                                && part["body"] == proposal["body"]
+                        })
                     })
-                }) {
+                {
                     return Err("Write outcome unknown. Pull and compare before retry".into());
                 }
-                s["syncReceipts"][key(&a, "proposal")?] = json!({"source":b["sha"],"part":proposal["part"]["id"],"page":proposal["part"]["page_id"],"head":b["head"]})
-            }
+                s["syncReceipts"][p] = json!({
+                    "source": normalized["sha"],
+                    "part": proposal["part"]["id"],
+                    "page": proposal["part"]["page_id"],
+                    "head": normalized["head"]
+                });
+                normalized
+            } else if act == "pull" {
+                normalize_package(yarnomancy::pull(edition_id).await?)?
+            } else {
+                return Err("Invalid sync action".into());
+            };
             b["edition"] = source["edition"].clone();
             if b["sha"] == source["sha"] && b != source {
                 return Err("Source changed without a new version".into());
@@ -1103,14 +1142,13 @@ async fn run(app: App, op: &str, mut a: V) -> Res {
             alternatives::copy_layout(&mut baseline, &s);
             receipt = edition::reconcile(&source, &b, &mut s);
             if a["preview"] == true {
-                drop(db);
-                let preview = store::render(
-                    app,
+                let preview = worker::invoke_sync(
+                    &app,
                     uid,
                     "layout_impact",
-                    json!({"baseline":baseline,"original":source}),
-                    b,
-                    s,
+                    json!({"baseline": baseline, "original": source}),
+                    Some(b),
+                    Some(s),
                 )
                 .await;
                 match preview {
@@ -1122,7 +1160,7 @@ async fn run(app: App, op: &str, mut a: V) -> Res {
             if a["stamp"].is_string() && a["stamp"] != b["sha"] {
                 return Err("Source advanced after preview".into());
             }
-            book = Some(b)
+            book = Some(b);
         }
         _ => return Err("Unknown operation".into()),
     }
@@ -1130,25 +1168,49 @@ async fn run(app: App, op: &str, mut a: V) -> Res {
         op,
         "accept_alternative" | "edit_container" | "apply_change_set" | "restore_document"
     ) {
-        alternatives::record(&mut s, rev)
+        alternatives::record(&mut s, rev);
     }
     if book.is_some() {
         s["undo"] = json!([]);
-        s["redo"] = json!([])
+        s["redo"] = json!([]);
     }
     s["revision"] = json!(rev + 1);
     s["history"].as_array_mut().unwrap().insert(
         0,
-        json!({"revision":rev+1,"author":a["author"],"label":a["label"].as_str().unwrap_or(op),"id":k}),
+        json!({
+            "revision": rev + 1,
+            "author": a["author"],
+            "label": a["label"].as_str().unwrap_or(op),
+            "id": k
+        }),
     );
     s["history"].as_array_mut().unwrap().truncate(120);
     receipt["publication"] = json!(uid);
     receipt["revision"] = json!(rev + 1);
     if !token.is_empty() {
-        s["receipts"][&token] = json!({"args":a,"operation":op,"result":receipt})
+        if !s["receipts"].is_object() {
+            s["receipts"] = json!({});
+        }
+        if !s["receiptOrder"].is_array() {
+            s["receiptOrder"] = json!([]);
+        }
+        s["receipts"][&token] = json!({"digest": digest, "operation": op, "result": receipt});
+        let mut expired = Vec::new();
+        {
+            let order = s["receiptOrder"].as_array_mut().unwrap();
+            order.push(json!(token));
+            while order.len() > 64 {
+                if let Some(old) = order.remove(0).as_str() {
+                    expired.push(old.to_string());
+                }
+            }
+        }
+        for old in expired {
+            s["receipts"].as_object_mut().unwrap().remove(&old);
+        }
     }
     store::save(
-        &mut db,
+        &app.pool,
         uid,
         book.as_ref().unwrap_or(&source),
         &s,
@@ -1156,77 +1218,345 @@ async fn run(app: App, op: &str, mut a: V) -> Res {
         book.is_some(),
     )
     .await?;
-    receipt["publication"] = json!(uid);
-    receipt["revision"] = json!(rev + 1);
     Ok(receipt)
 }
-// The gateway authenticates requests. This process only accepts local proxy
-// traffic. Identity headers are attribution, never a substitute for validation.
-async fn gateway(
-    req: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> axum::response::Response {
-    if std::env::var_os("APP_BASE_URL").is_some() && req.uri().path() != "/health" {
-        let Some(actor) = req
-            .headers()
-            .get("x-presswright-actor")
-            .and_then(|h| h.to_str().ok())
-            .filter(|v| !v.trim().is_empty())
-        else {
-            return StatusCode::UNAUTHORIZED.into_response();
+
+#[derive(Deserialize)]
+struct StageQuery {
+    path: String,
+    mime: String,
+    bytes: usize,
+    token: Option<String>,
+}
+
+fn parse_media_path(path: &str) -> Option<(String, String, String)> {
+    let rest = path.strip_prefix("/media/")?;
+    let mut parts = rest.splitn(3, '/');
+    let uid = parts.next()?;
+    let variant = parts.next()?;
+    let asset = parts.next()?;
+    if uid.is_empty()
+        || !uid.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+        || !matches!(variant, "art" | "proxy" | "font")
+        || asset.is_empty()
+        || asset.contains("..")
+        || asset.contains('/')
+        || !valid_name(asset)
+    {
+        return None;
+    }
+    Some((uid.to_string(), variant.to_string(), asset.to_string()))
+}
+
+fn valid_uuid(s: &str) -> bool {
+    s.len() == 36 && s.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+}
+
+async fn stage(
+    State(app): State<Shared>,
+    Extension(actor): Extension<Actor>,
+    Query(q): Query<StageQuery>,
+) -> Response {
+    let Some((uid, variant, asset)) = parse_media_path(&q.path) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if q.bytes == 0
+        || q.bytes > 48_000_000
+        || !matches!(
+            q.mime.as_str(),
+            "font/otf" | "font/ttf" | "image/jpeg" | "image/png" | "image/webp"
+        )
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let owner = actor.0.as_deref().unwrap_or("local");
+    if let Some(token) = q.token {
+        if !valid_uuid(&token) {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        let s3_key = format!("staging/{owner}/{token}");
+        let Ok(raw) = objects::get_temp(&app, &s3_key, &q.mime, 48_000_000).await else {
+            return StatusCode::BAD_REQUEST.into_response();
         };
-        return ACTOR.scope(actor.to_owned(), next.run(req)).await;
+        if raw.len() != q.bytes {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        let status = store::ingest_asset(&app, &uid, &variant, &asset, &q.mime, raw).await;
+        if status.is_success() {
+            objects::delete_temp(&app, &s3_key).await;
+        }
+        return status.into_response();
     }
-    next.run(req).await
+    let token = id();
+    let s3_key = format!("staging/{owner}/{token}");
+    match objects::presign_put(&app, &s3_key, &q.mime, Some(q.bytes as i64)).await {
+        Ok(url) => (
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({"url": url, "token": token})),
+        )
+            .into_response(),
+        Err(_) => StatusCode::BAD_REQUEST.into_response(),
+    }
 }
-tokio::task_local! {static ACTOR:String;}
+
+async fn manifest(State(app): State<Shared>, Extension(actor): Extension<Actor>) -> Response {
+    let owner = actor.0.as_deref().unwrap_or("local");
+    let token = id();
+    let s3_key = format!("staging/{owner}/{token}");
+    match objects::presign_put(&app, &s3_key, "application/json", None).await {
+        Ok(url) => (
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({"url": url, "token": token})),
+        )
+            .into_response(),
+        Err(_) => StatusCode::BAD_REQUEST.into_response(),
+    }
+}
+
+async fn maybe_offload(app: &AppState, actor: &Actor, value: V, mcp: bool) -> Response {
+    let bytes = serde_json::to_vec(&value).unwrap_or_default();
+    if app.origin.is_some() && app.s3.is_some() && bytes.len() >= 700 * 1024 {
+        let owner = actor.0.as_deref().unwrap_or("local");
+        let s3_key = format!("staging/{owner}/{}", id());
+        if objects::put_temp(app, &s3_key, "application/json", bytes)
+            .await
+            .is_ok()
+            && let Ok(transfer) = objects::presign_get(app, &s3_key, "application/json").await
+        {
+            if mcp {
+                let text = value["result"]["content"]
+                    .as_array()
+                    .and_then(|arr| arr.iter().find(|x| x["type"] == "text"))
+                    .and_then(|x| x["text"].as_str());
+                let summary = match text {
+                    Some(t) if t.len() < 512 * 1024 => t,
+                    _ => "Large operation result",
+                };
+                return (
+                    [(header::CACHE_CONTROL, "no-store")],
+                    Json(json!({
+                        "id": value["id"],
+                        "jsonrpc": "2.0",
+                        "result": {
+                            "content": [
+                                {"type": "text", "text": summary},
+                                {"type": "resource_link", "uri": transfer, "name": "Result", "mimeType": "application/json"}
+                            ]
+                        }
+                    })),
+                )
+                    .into_response();
+            }
+            return (
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(json!({"presswrightTransfer": transfer})),
+            )
+                .into_response();
+        }
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
+    ([(header::CACHE_CONTROL, "no-store")], Json(value)).into_response()
+}
+
 async fn api(
-    State(app): State<App>,
+    State(app): State<Shared>,
     Path(op): Path<String>,
-    Json(a): Json<V>,
-) -> impl IntoResponse {
-    match run(app, &op, a).await {
-        Ok(v) => (StatusCode::OK, Json(v)),
-        Err(e) => (StatusCode::CONFLICT, Json(json!({"error":e}))),
+    Extension(actor): Extension<Actor>,
+    Json(mut a): Json<V>,
+) -> Response {
+    if let Some(token) = a["presswrightManifest"].as_str().map(str::to_owned) {
+        if !valid_uuid(&token) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "Invalid manifest token"})),
+            )
+                .into_response();
+        }
+        let owner = actor.0.as_deref().unwrap_or("local");
+        let s3_key = format!("staging/{owner}/{token}");
+        let raw = match objects::get_temp(&app, &s3_key, "application/json", 48_000_000).await {
+            Ok(data) => {
+                objects::delete_temp(&app, &s3_key).await;
+                data
+            }
+            Err(e) => {
+                return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response();
+            }
+        };
+        a = match serde_json::from_slice(&raw) {
+            Ok(v) => v,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": e.to_string()})),
+                )
+                    .into_response();
+            }
+        };
+    }
+    match run(app.clone(), &op, a, actor.clone()).await {
+        Ok(v) => maybe_offload(&app, &actor, v, false).await,
+        Err(e) => (StatusCode::CONFLICT, Json(json!({"error": e}))).into_response(),
     }
 }
-async fn mcp(State(app): State<App>, Json(q): Json<V>) -> axum::response::Response {
+
+async fn mcp(
+    State(app): State<Shared>,
+    Extension(actor): Extension<Actor>,
+    Json(q): Json<V>,
+) -> Response {
     if q.get("id").is_none() {
         return StatusCode::ACCEPTED.into_response();
     }
-    let r=match q["method"].as_str().unwrap_or(""){
- "initialize"=>json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"Presswright","version":"0.1.0"}}),
- "tools/list"=>json!({"tools":catalog()}),
- "ping"=>json!({}),
- "tools/call"=>{let p=&q["params"];match run(app,p["name"].as_str().unwrap_or(""),p["arguments"].clone()).await{
- Ok(mut v)=>{let images=["png","png2"].map(|key|v.as_object_mut().and_then(|o|o.remove(key)));let mut content=vec![json!({"type":"text","text":v.to_string()})];for data in images.into_iter().flatten(){content.push(json!({"type":"image","mimeType":"image/png","data":data}))}json!({"content":content})},
- Err(e)=>json!({"isError":true,"content":[{"type":"text","text":e}]})}},
- _=>return Json(json!({"jsonrpc":"2.0","id":q["id"],"error":{"code":-32601,"message":"Unknown method"}})).into_response()};
-    Json(json!({"jsonrpc":"2.0","id":q["id"],"result":r})).into_response()
+    let r = match q["method"].as_str().unwrap_or("") {
+        "initialize" => json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "Presswright", "version": "0.1.0"}
+        }),
+        "tools/list" => json!({"tools": catalog()}),
+        "ping" => json!({}),
+        "tools/call" => {
+            let p = &q["params"];
+            match run(
+                app.clone(),
+                p["name"].as_str().unwrap_or(""),
+                p["arguments"].clone(),
+                actor.clone(),
+            )
+            .await
+            {
+                Ok(mut v) => {
+                    let images =
+                        ["png", "png2"].map(|key| v.as_object_mut().and_then(|o| o.remove(key)));
+                    let mut content = vec![json!({"type": "text", "text": v.to_string()})];
+                    for data in images.into_iter().flatten() {
+                        content
+                            .push(json!({"type": "image", "mimeType": "image/png", "data": data}));
+                    }
+                    json!({"content": content})
+                }
+                Err(e) => json!({"isError": true, "content": [{"type": "text", "text": e}]}),
+            }
+        }
+        _ => {
+            return Json(json!({
+                "jsonrpc": "2.0",
+                "id": q["id"],
+                "error": {"code": -32601, "message": "Unknown method"}
+            }))
+            .into_response();
+        }
+    };
+    maybe_offload(
+        &app,
+        &actor,
+        json!({"jsonrpc": "2.0", "id": q["id"], "result": r}),
+        true,
+    )
+    .await
 }
-#[tokio::main]
-async fn main() {
-    let db = store::connect().await;
-    let shared = Arc::new(Mutex::new(db));
-    if std::env::var("PRESS_API_ONLY").as_deref() != Ok("1") {
-        tokio::spawn(jobs::worker(shared.clone()));
+
+async fn check(State(app): State<Shared>, mut req: Request, next: Next) -> Response {
+    if req.uri().path() == "/health" {
+        return next.run(req).await;
     }
-    let app = Router::new()
+    if let Some(origin) = &app.origin {
+        // The shared ALB validates web, agent, and API-key JWTs before invoking Lambda.
+        let mut response = if let Some(account) = ahara_account(&req) {
+            req.extensions_mut().insert(Actor(Some(account)));
+            next.run(req).await
+        } else {
+            StatusCode::UNAUTHORIZED.into_response()
+        };
+        response
+            .headers_mut()
+            .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
+        return response;
+    }
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or("");
+    let name = host.split(':').next().unwrap_or_default();
+    if !(name.parse::<Ipv4Addr>() == Ok(app.bind)
+        || (app.bind.is_loopback() && name == "localhost"))
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    req.extensions_mut().insert(Actor(None));
+    next.run(req).await
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let lambda = env::var_os("AWS_LAMBDA_RUNTIME_API").is_some();
+    let origin = if lambda {
+        Some(env::var("APP_BASE_URL")?.parse()?)
+    } else {
+        None
+    };
+    let pool = store::connect(lambda).await?;
+    let aws_cfg =
+        if env::var_os("ASSET_BUCKET").is_some() || env::var_os("WORKER_FUNCTION").is_some() {
+            Some(aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await)
+        } else {
+            None
+        };
+    let s3 = if let Ok(bucket) = env::var("ASSET_BUCKET") {
+        Some((aws_sdk_s3::Client::new(aws_cfg.as_ref().unwrap()), bucket))
+    } else {
+        ensure!(!lambda, "Lambda requires ASSET_BUCKET");
+        None
+    };
+    let worker_lambda = if let Ok(name) = env::var("WORKER_FUNCTION") {
+        Some((aws_sdk_lambda::Client::new(aws_cfg.as_ref().unwrap()), name))
+    } else {
+        ensure!(!lambda, "Lambda requires WORKER_FUNCTION");
+        None
+    };
+    let bind: Ipv4Addr = env::var("BIND_ADDR")
+        .unwrap_or_else(|_| "127.0.0.1".into())
+        .parse()?;
+    ensure!(
+        bind.is_loopback() || bind.is_private(),
+        "Bind to a private LAN or loopback address"
+    );
+    let state = Arc::new(AppState {
+        pool,
+        s3,
+        lambda: worker_lambda,
+        origin,
+        bind,
+    });
+    let router = Router::new()
         .route("/api/{op}", post(api))
         .route("/mcp", post(mcp))
+        .route("/stage", post(stage))
+        .route("/manifest", post(manifest))
         .route("/health", get(|| async { "ok" }))
         .route(
             "/media/{uid}/{variant}/{asset}",
             get(store::asset).put(store::upload),
         )
         .route("/proofs/{filename}", get(store::proof))
-        .layer(axum::middleware::from_fn(gateway))
-        .fallback_service(ServeDir::new("dist"))
-        .layer(DefaultBodyLimit::max(48_000_000))
-        .with_state(shared);
-    let addr = "127.0.0.1:3610";
-    println!("Presswright http://{addr}");
-    axum::serve(tokio::net::TcpListener::bind(addr).await.unwrap(), app)
-        .await
-        .unwrap()
+        .layer(DefaultBodyLimit::max(if lambda {
+            950 * 1024
+        } else {
+            48_000_000
+        }))
+        .route_layer(middleware::from_fn_with_state(state.clone(), check))
+        .with_state(state);
+    if lambda {
+        lambda_http::run(router)
+            .await
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    } else {
+        let port: u16 = env::var("PORT").unwrap_or_else(|_| "3610".into()).parse()?;
+        let listener = tokio::net::TcpListener::bind((bind, port)).await?;
+        println!("Presswright http://{}", listener.local_addr()?);
+        axum::serve(listener, router.fallback_service(ServeDir::new("dist"))).await?;
+    }
+    Ok(())
 }

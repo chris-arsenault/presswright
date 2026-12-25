@@ -152,10 +152,10 @@ function width(t: string, f: number, size: number, tracking = 0) {
 function measure(t: string, limit: number, f: number, size: number, tr = 0) {
   const lines: string[] = [];
   let line = "",
-    n = 0,
-    sp = width(" ", f, size, tr);
+    n = 0;
+  const sp = width(" ", f, size, tr);
   for (const word of t.split(/\s+/)) {
-    let w = width(word, f, size, tr);
+    const w = width(word, f, size, tr);
     if (line && n + sp + w > limit) {
       lines.push(line);
       line = "";
@@ -281,7 +281,7 @@ export function compose(d: any, s: any): Page[] {
       line = "";
     };
     for (const c of value) {
-      let f = glyph(font, c).index ? font : glyph(3, c).index ? 3 : 4;
+      const f = glyph(font, c).index ? font : glyph(3, c).index ? 3 : 4;
       if (f !== face) {
         flush();
         face = f;
@@ -299,7 +299,7 @@ export function compose(d: any, s: any): Page[] {
     H: number,
     slot = "lead",
   ) {
-    let a = {
+    const a = {
       type: "image",
       asset: t.renditions?.[slot]?.[asset] || asset,
       candidate: asset,
@@ -362,7 +362,7 @@ export function compose(d: any, s: any): Page[] {
         "",
         1.1,
       );
-      let run = (d.group || d.volumeTitle || "").toUpperCase().slice(0, 31);
+      const run = (d.group || d.volumeTitle || "").toUpperCase().slice(0, 31);
       text(
         run,
         w - m - t.gutter - width(run, 0, 7.3, 0.7),
@@ -486,7 +486,7 @@ export function compose(d: any, s: any): Page[] {
           ht,
         );
       } else {
-        let edge = t.wrap === "bleed";
+        const edge = t.wrap === "bleed";
         lastImage = picture(
           img,
           edge ? -t.bleed : left,
@@ -504,7 +504,7 @@ export function compose(d: any, s: any): Page[] {
     text(label, left + (floatLeft ? side : 0), y + 5, 8, 1, t.accent, "", 1.2);
     y += 17;
     const titleSize = t.titleSize || (d.structure === "flow" ? 34 : 25);
-    for (let l of measure(d.title, avail - side, 1, titleSize)) {
+    for (const l of measure(d.title, avail - side, 1, titleSize)) {
       ensure(titleSize + 6);
       text(
         l,
@@ -606,8 +606,8 @@ export function compose(d: any, s: any): Page[] {
       }
       return;
     }
-    let height = ls.length * lh + 19,
-      nx = left,
+    const height = ls.length * lh + 19;
+    let nx = left,
       ny = y;
     const gap = spec.gap ?? 6;
     const unsuitable =
@@ -1102,7 +1102,7 @@ export function compose(d: any, s: any): Page[] {
         const from = p!.ops.length;
         if (a.letters) {
           for (const c of graphemes(line)) {
-            let l = a.letters[idx++] || {};
+            const l = a.letters[idx++] || {};
             text(
               c,
               x,
@@ -1232,7 +1232,7 @@ export function compose(d: any, s: any): Page[] {
         slot.id,
       );
       y += ih + 4;
-      for (let l of lines) {
+      for (const l of lines) {
         text(l, ix, y + 9, 9, 2, t.ink, slot.id);
         y += 12;
       }
@@ -1638,8 +1638,8 @@ function anchorText(value: string) {
 export function bindDocument(d: any, s: any) {
   let body = anchorCache.get(d.parts);
   if (!body) {
-    let text = "",
-      ends: number[] = [];
+    let text = "";
+    const ends: number[] = [];
     for (const p of d.parts) {
       const str = anchorText(p.body);
       if (str) text += (text ? " " : "") + str;

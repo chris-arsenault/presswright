@@ -99,10 +99,9 @@ const send = async (op: string, args = {}) => {
       redirect: "error",
     });
     if (!sent.ok) throw Error("Manifest upload failed");
-    headers["x-presswright-manifest"] = token;
-    payload = "";
+    payload = JSON.stringify({ presswrightManifest: token });
   }
-  let res = await request("/api/" + op, {
+  const res = await request("/api/" + op, {
     method: "POST",
     headers,
     body: payload,
@@ -153,7 +152,7 @@ function Media({ src, ...attrs }: any) {
       if (object) URL.revokeObjectURL(object);
     };
   }, [src]);
-  return <img {...attrs} ref={ref} src={config ? undefined : src} />;
+  return <img alt={attrs.alt ?? ""} {...attrs} ref={ref} src={config ? undefined : src} />;
 }
 async function download(e: any) {
   if (!config) return;
@@ -258,14 +257,14 @@ function locateText(p: any, o: any, x: number, u: number, v: number) {
   };
 }
 function Leaf({ p, edit, proofMode, loss, select, target, scale = 1.7 }: any) {
-  let ref = useRef<HTMLCanvasElement>(null);
+  const ref = useRef<HTMLCanvasElement>(null);
   useEffect(() => {
     let on = true;
-    let c = document.createElement("canvas");
+    const c = document.createElement("canvas");
     const controller = new AbortController();
     paint(c, p, (k: string) => load(k, controller.signal), scale).then(() => {
       if (on && ref.current) {
-        let el = ref.current;
+        const el = ref.current;
         el.width = c.width;
         el.height = c.height;
         el.getContext("2d")!.drawImage(c, 0, 0);
@@ -279,7 +278,7 @@ function Leaf({ p, edit, proofMode, loss, select, target, scale = 1.7 }: any) {
   const drag = useRef<any>(null);
   const start = useRef([0, 0]);
   function point(e: any) {
-    let r = e.currentTarget.getBoundingClientRect();
+    const r = e.currentTarget.getBoundingClientRect();
     return [(e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height];
   }
   return (
@@ -354,7 +353,7 @@ function Leaf({ p, edit, proofMode, loss, select, target, scale = 1.7 }: any) {
           });
         }}
         onPointerUp={async (e) => {
-          let [u, v] = point(e).map((n) => Math.min(1, Math.max(0, n))),
+          const [u, v] = point(e).map((n) => Math.min(1, Math.max(0, n))),
             [l, t] = start.current,
             x = l * p.w,
             y = t * p.h;
@@ -362,7 +361,7 @@ function Leaf({ p, edit, proofMode, loss, select, target, scale = 1.7 }: any) {
             drag.current = null;
             if (Math.hypot(u - l, v - t) > 0.01) return;
           }
-          let a = [...p.ops]
+          const a = [...p.ops]
             .reverse()
             .find(
               (a) =>
@@ -376,7 +375,9 @@ function Leaf({ p, edit, proofMode, loss, select, target, scale = 1.7 }: any) {
               const img = await load(a.asset);
               originalRegion = sourceRect(a, img, [x, y], [u * p.w, v * p.h]);
               (img as any).close?.();
-            } catch {}
+            } catch {
+              // ignore unreadable preview artwork
+            }
           }
           select({
             originalRegion,
@@ -694,9 +695,9 @@ function App() {
     sentBook = book;
   }, [dragging, id, s, alt, selectSlot, context, view, offset]);
   useEffect(() => {
-    let timer = setInterval(async () => {
+    const timer = setInterval(async () => {
       try {
-        let v = await api("studio");
+        const v = await api("studio");
         if (v.revision > s.revision) {
           if (v.source !== book.sha) {
             location.reload();
@@ -713,13 +714,15 @@ function App() {
           V(fresh.orders.findIndex((list: string[]) => list.includes(id)));
           set(fresh);
         }
-      } catch {}
+      } catch {
+        // retry on next poll interval
+      }
     }, 5500);
     return () => clearInterval(timer);
   }, [s, id, branch]);
   useEffect(() => {
     if (msg) {
-      let timer = setTimeout(() => tell(""), 6000);
+      const timer = setTimeout(() => tell(""), 6000);
       return () => clearTimeout(timer);
     }
   }, [msg]);
@@ -782,7 +785,7 @@ function App() {
         )
           throw Error("Return to the active design first.");
       }
-      let r = await api(op, { expected: s.revision, ...args });
+      const r = await api(op, { expected: s.revision, ...args });
       if (op === "layout_impact") {
         deltaTo(r);
         return r;
@@ -918,7 +921,7 @@ function App() {
           step={step}
           defaultValue={obj[k] ?? base}
           onBlur={(e) => {
-            let a = e.target.valueAsNumber;
+            const a = e.target.valueAsNumber;
             if (
               e.target.validity.valid &&
               isFinite(a) &&
@@ -959,7 +962,9 @@ function App() {
   if (view === "Production" && component !== "Interior" && cover.spine)
     try {
       jacketPage = jacket(book, s, vol, component === "Mask");
-    } catch {}
+    } catch {
+      // incomplete cover dimensions
+    }
   if (view === "Production" && component === "Endpaper")
     jacketPage = cover.endAsset ? endpaper(s, vol) : null;
   const output =
@@ -1097,10 +1102,10 @@ function App() {
           >
             {
               [
-                <MessageSquare />,
-                <SlidersHorizontal />,
-                <Images />,
-                <History />,
+                <MessageSquare key="Review" />,
+                <SlidersHorizontal key="Adjust" />,
+                <Images key="Art" />,
+                <History key="History" />,
               ][i]
             }
             {v}
@@ -1424,7 +1429,7 @@ function App() {
                 <button
                   onClick={() => {
                     C(false);
-                    let i = pages.findIndex((p) =>
+                    const i = pages.findIndex((p) =>
                       p.ops.some((o: any) => o.part === n.id),
                     );
                     page(Math.max(0, i));
@@ -2389,7 +2394,7 @@ function App() {
             <button
               className="outline"
               onClick={async () => {
-                let k = prompt(
+                const k = prompt(
                   "Enter an existing asset ID to link another candidate",
                 );
                 if (
@@ -2993,11 +2998,11 @@ function App() {
               >
                 {
                   [
-                    <BookOpen />,
-                    <Layers />,
-                    <FileText />,
-                    <Images />,
-                    <Printer />,
+                    <BookOpen key="Proof" />,
+                    <Layers key="Storyboard" />,
+                    <FileText key="Pages" />,
+                    <Images key="Artwork" />,
+                    <Printer key="Production" />,
                   ][i]
                 }
                 {v}
@@ -4055,7 +4060,7 @@ function App() {
                   onDragStart={(e) => e.dataTransfer.setData("text", x.id)}
                   onDragOver={(e) => e.preventDefault()}
                   onDrop={(e) => {
-                    let k = e.dataTransfer.getData("text");
+                    const k = e.dataTransfer.getData("text");
                     if (k && k !== x.id) move(k, x.id);
                   }}
                 >
@@ -4251,7 +4256,7 @@ function Library() {
               accept=".json"
               disabled={busy}
               onChange={async (e) => {
-                let f = e.target.files?.[0];
+                const f = e.target.files?.[0];
                 e.target.value = "";
                 if (f)
                   try {
@@ -4303,7 +4308,7 @@ connect()
           ];
           const bytes = await Promise.all(
             fonts.map(async (n) => {
-              let r = await (n.startsWith("/media/") ? request(n) : fetch(n));
+              const r = await (n.startsWith("/media/") ? request(n) : fetch(n));
               if (!r.ok) throw Error("Missing font " + n);
               return r.arrayBuffer();
             }),
