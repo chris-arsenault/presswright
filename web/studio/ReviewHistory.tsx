@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import {
   AlertTriangle,
+  ArrowUpRight,
   Check,
   GitBranch,
   GitCompare,
@@ -9,6 +10,7 @@ import {
   RotateCcw,
   Send,
   Trash2,
+  X,
 } from "lucide-react";
 import { send } from "../api";
 import { useStudio } from "../store";
@@ -197,8 +199,21 @@ export function HistoryPanel({ compareExpanded = false }: { compareExpanded?: bo
     setToast,
   } = useStudio();
   const [newAltName, setNewAltName] = useState("");
+  const [comparedAlt, setComparedAlt] = useState("");
   const [impact, setImpact] = useState<any>(null);
-  const [visualCompare, setVisualCompare] = useState<{ before?: string; after?: string; delta?: number } | null>(null);
+  const [visualCompare, setVisualCompare] = useState<{
+    altName: string;
+    docId: string;
+    before?: string;
+    after?: string;
+    delta?: number;
+  } | null>(null);
+  const [restoreFeedback, setRestoreFeedback] = useState<{
+    from: number;
+    docId: string;
+    docTitle: string;
+    impact?: any;
+  } | null>(null);
   const [busy, setBusy] = useState(false);
 
   async function createAlt() {
@@ -225,6 +240,7 @@ export function HistoryPanel({ compareExpanded = false }: { compareExpanded?: bo
     try {
       const fresh = await send("state", name ? { alternative: name } : {});
       setBranch(name, fresh);
+      setComparedAlt("");
       setImpact(null);
       setVisualCompare(null);
     } catch (err: any) {
@@ -232,7 +248,15 @@ export function HistoryPanel({ compareExpanded = false }: { compareExpanded?: bo
     }
   }
 
-  async function runServerAction(op: string, extra: Record<string, any> = {}) {
+  async function runServerAction(
+    op: string,
+    extra: Record<string, any> = {},
+    quietToast = false,
+  ) {
+    if (dirty) {
+      setToast("Save or discard uncommitted edits first.");
+      return;
+    }
     setBusy(true);
     try {
       const res = await send(op, { expected: committed.revision, ...extra });
@@ -246,10 +270,17 @@ export function HistoryPanel({ compareExpanded = false }: { compareExpanded?: bo
       );
       if (op === "accept_alternative" || op === "discard_alternative") {
         setBranch("", fresh);
+        if (!extra.alternative || extra.alternative === comparedAlt) {
+          setComparedAlt("");
+          setImpact(null);
+          setVisualCompare(null);
+        }
       } else {
         syncFromServer(fresh);
       }
-      setToast(`${op.replace(/_/g, " ")} complete`);
+      if (!quietToast) {
+        setToast(`${op.replace(/_/g, " ")} complete`);
+      }
       return res;
     } catch (err: any) {
       setToast(err.message || String(err));
@@ -258,21 +289,82 @@ export function HistoryPanel({ compareExpanded = false }: { compareExpanded?: bo
     }
   }
 
-  async function runVisualCompare(altName: string) {
-    if (!docId) return;
+  async function restoreWork(revision: number) {
+    if (!docId || branch) return;
+    const docTitle = book.docs?.[docId]?.title || docId;
+    const res = await runServerAction(
+      "restore_document",
+      { id: docId, revision },
+      true,
+    );
+    if (!res) return;
+    const imp = res.impact;
+    setRestoreFeedback({ from: revision, docId, docTitle, impact: imp });
+    if (imp) {
+      const count = imp.changes?.length ?? 0;
+      const pages =
+        Array.isArray(imp.before) && Array.isArray(imp.after)
+          ? ` · pages ${imp.before.join("/")} → ${imp.after.join("/")}`
+          : "";
+      setToast(
+        `Restored ${docTitle} from r${revision} (${count} work${count === 1 ? "" : "s"} affected${pages})`,
+      );
+    } else {
+      setToast(`Restored ${docTitle} from r${revision}`);
+    }
+  }
+
+  async function runVisualCompare(
+    altName: string,
+    targetDocId?: string,
+    reuseImpact?: any,
+  ) {
+    if (!altName) return;
     setBusy(true);
     try {
-      const [imp, beforeRender, afterRender] = await Promise.all([
-        send("layout_impact", { expected: committed.revision, alternative: altName }),
-        send("render_spread", { id: docId, page: 0 }),
-        send("render_spread", { id: docId, page: 0, alternative: altName }),
-      ]);
+      const requestedDoc = targetDocId || docId;
+      let imp = reuseImpact && comparedAlt === altName ? reuseImpact : null;
+      let beforeRender: any = null;
+      let afterRender: any = null;
+      let focusDoc = requestedDoc;
+
+      if (!imp && focusDoc) {
+        [imp, beforeRender, afterRender] = await Promise.all([
+          send("layout_impact", { expected: committed.revision, alternative: altName }),
+          send("render_spread", { id: focusDoc, page: 0 }),
+          send("render_spread", { id: focusDoc, page: 0, alternative: altName }),
+        ]);
+      } else {
+        if (!imp) {
+          imp = await send("layout_impact", {
+            expected: committed.revision,
+            alternative: altName,
+          });
+        }
+        if (!focusDoc) {
+          focusDoc = imp?.changes?.[0]?.id || "";
+        }
+        if (focusDoc) {
+          [beforeRender, afterRender] = await Promise.all([
+            send("render_spread", { id: focusDoc, page: 0 }),
+            send("render_spread", { id: focusDoc, page: 0, alternative: altName }),
+          ]);
+        }
+      }
+
+      setComparedAlt(altName);
       setImpact(imp);
-      setVisualCompare({
-        before: beforeRender.url,
-        after: afterRender.url,
-        delta: (afterRender.total || 0) - (beforeRender.total || 0),
-      });
+      if (focusDoc && beforeRender && afterRender) {
+        setVisualCompare({
+          altName,
+          docId: focusDoc,
+          before: beforeRender.url,
+          after: afterRender.url,
+          delta: (afterRender.total || 0) - (beforeRender.total || 0),
+        });
+      } else {
+        setVisualCompare(null);
+      }
     } catch (err: any) {
       setToast(err.message || String(err));
     } finally {
@@ -282,6 +374,10 @@ export function HistoryPanel({ compareExpanded = false }: { compareExpanded?: bo
 
   const altInfo = branch ? draft.alternatives?.[branch] : null;
   const needsRebase = altInfo && altInfo.base < committed.revision;
+  const activeCompareAlt = comparedAlt || branch;
+  const comparedAltLabel = activeCompareAlt
+    ? draft.alternatives?.[activeCompareAlt]?.label || activeCompareAlt
+    : "";
 
   return (
     <div className="panel-stack">
@@ -315,7 +411,12 @@ export function HistoryPanel({ compareExpanded = false }: { compareExpanded?: bo
                 </button>
                 <button
                   className="ghost-sm"
-                  title="Discard alternative"
+                  disabled={busy || dirty}
+                  title={
+                    dirty
+                      ? "Save or discard uncommitted edits first"
+                      : "Discard alternative"
+                  }
                   onClick={() => runServerAction("discard_alternative", { alternative: key })}
                 >
                   <Trash2 />
@@ -347,14 +448,24 @@ export function HistoryPanel({ compareExpanded = false }: { compareExpanded?: bo
             </button>
             <button
               className={needsRebase ? "primary" : "outline"}
-              disabled={busy}
+              disabled={busy || dirty}
+              title={
+                dirty
+                  ? "Save or discard uncommitted edits before rebasing"
+                  : "Rebase alternative onto latest active revision"
+              }
               onClick={() => runServerAction("rebase_alternative", { alternative: branch })}
             >
               <RefreshCw /> Rebase
             </button>
             <button
               className="primary"
-              disabled={busy}
+              disabled={busy || dirty}
+              title={
+                dirty
+                  ? "Save or discard uncommitted edits before applying"
+                  : "Apply this alternative to the active edition"
+              }
               onClick={() => runServerAction("accept_alternative", { alternative: branch })}
             >
               <Check /> Apply
@@ -371,36 +482,82 @@ export function HistoryPanel({ compareExpanded = false }: { compareExpanded?: bo
               Pages: {impact.before?.join("/")} → {impact.after?.join("/")}
             </small>
           </div>
-          {(impact.changes || []).map((c: any) => (
-            <button
-              key={c.id}
-              className="impact-row"
-              onClick={() => openDoc(c.id)}
-            >
-              <strong>{book.docs?.[c.id]?.title || c.id}</strong>
-              <small>{(c.reasons || []).join(" · ")}</small>
-            </button>
-          ))}
+          {(impact.changes || []).map((c: any) => {
+            const isComparing = visualCompare?.docId === c.id;
+            return (
+              <div
+                key={c.id}
+                className="row"
+                style={{ alignItems: "stretch", gap: 4, marginTop: 4 }}
+              >
+                <button
+                  className="impact-row"
+                  style={{
+                    marginTop: 0,
+                    flex: 1,
+                    ...(isComparing
+                      ? { borderColor: "var(--red)", background: "#fdf5f2" }
+                      : {}),
+                  }}
+                  disabled={busy || !activeCompareAlt}
+                  title="Compare this work in place"
+                  onClick={() =>
+                    activeCompareAlt && runVisualCompare(activeCompareAlt, c.id, impact)
+                  }
+                >
+                  <strong>
+                    {book.docs?.[c.id]?.title || c.id}
+                    {isComparing ? " · comparing" : ""}
+                  </strong>
+                  <small>{(c.reasons || []).join(" · ")}</small>
+                </button>
+                <button
+                  className="ghost-sm"
+                  title="Open in Proof"
+                  onClick={() => openDoc(c.id)}
+                >
+                  <ArrowUpRight />
+                  {compareExpanded ? " Open in Proof" : ""}
+                </button>
+              </div>
+            );
+          })}
         </div>
       )}
 
       {visualCompare && (
-        <div className={compareExpanded ? "ab-grid" : "panel-stack"}>
-          {visualCompare.before && (
-            <div className="compare-pane">
-              <small>Active edition (before)</small>
-              <MediaImg src={visualCompare.before} />
-            </div>
-          )}
-          {visualCompare.after && (
-            <div className="compare-pane">
-              <small>
-                Alternative (after · delta {visualCompare.delta! >= 0 ? "+" : ""}
-                {visualCompare.delta} pp)
-              </small>
-              <MediaImg src={visualCompare.after} />
-            </div>
-          )}
+        <div className="panel-stack">
+          <div className="row" style={{ justifyContent: "space-between" }}>
+            <small className="muted">
+              Comparing{" "}
+              <strong>{book.docs?.[visualCompare.docId]?.title || visualCompare.docId}</strong>
+              {comparedAltLabel ? ` · ${comparedAltLabel}` : ""}
+            </small>
+            <button
+              className="ghost-sm"
+              title="Open compared work in Proof"
+              onClick={() => openDoc(visualCompare.docId)}
+            >
+              <ArrowUpRight /> Open in Proof
+            </button>
+          </div>
+          <div className={compareExpanded ? "ab-grid" : "panel-stack"}>
+            {visualCompare.before && (
+              <div className="compare-pane">
+                <small>Active edition (before)</small>
+                <MediaImg src={visualCompare.before} />
+              </div>
+            )}
+            {visualCompare.after && (
+              <div className="compare-pane">
+                <small>
+                  Alternative (after · delta {visualCompare.delta! >= 0 ? "+" : ""}
+                  {visualCompare.delta} pp)
+                </small>
+                <MediaImg src={visualCompare.after} />
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -410,37 +567,107 @@ export function HistoryPanel({ compareExpanded = false }: { compareExpanded?: bo
           <div className="row">
             <button
               className="outline"
-              disabled={!draft.undo?.length || busy}
+              disabled={Boolean(branch) || !draft.undo?.length || busy || dirty}
+              title={
+                branch
+                  ? "Undo applies only to the active edition. Return to active to undo commits."
+                  : dirty
+                    ? "Save or discard uncommitted edits before undoing a commit"
+                    : "Undo the last committed layout change"
+              }
               onClick={() => runServerAction("undo_layout")}
             >
               <RotateCcw /> Undo commit
             </button>
             <button
               className="outline"
-              disabled={!draft.redo?.length || busy}
+              disabled={Boolean(branch) || !draft.redo?.length || busy || dirty}
+              title={
+                branch
+                  ? "Redo applies only to the active edition. Return to active to redo commits."
+                  : dirty
+                    ? "Save or discard uncommitted edits before redoing a commit"
+                    : "Redo the last undone layout change"
+              }
               onClick={() => runServerAction("redo_layout")}
             >
               Redo commit
             </button>
           </div>
-          <div className="history-list">
-            {(draft.history || []).slice(0, 20).map((entry: any) => (
-              <div key={entry.revision} className="row history-row">
-                <span>
-                  <strong>r{entry.revision}</strong> · {entry.label}
-                </span>
-                {entry.id === docId && (
-                  <button
-                    className="ghost-sm"
-                    onClick={() =>
-                      runServerAction("restore_document", { id: docId, revision: entry.revision })
-                    }
-                  >
-                    Restore work
-                  </button>
-                )}
+          {branch && (
+            <p className="muted">
+              Undo and redo apply to the active edition. Return to active to rewind commits.
+            </p>
+          )}
+          {restoreFeedback && (
+            <div className="branch-box">
+              <div className="row" style={{ justifyContent: "space-between" }}>
+                <strong>
+                  Restored {restoreFeedback.docTitle} from r{restoreFeedback.from}
+                </strong>
+                <button
+                  className="ghost-sm"
+                  title="Dismiss restore summary"
+                  onClick={() => setRestoreFeedback(null)}
+                >
+                  <X />
+                </button>
               </div>
-            ))}
+              {restoreFeedback.impact ? (
+                <>
+                  <small className="muted">
+                    {restoreFeedback.impact.changes?.length || 0} works affected
+                    {Array.isArray(restoreFeedback.impact.before) &&
+                    Array.isArray(restoreFeedback.impact.after)
+                      ? ` · Pages: ${restoreFeedback.impact.before.join("/")} → ${restoreFeedback.impact.after.join("/")}`
+                      : ""}
+                  </small>
+                  {(restoreFeedback.impact.changes || []).map((c: any) => (
+                    <button
+                      key={c.id}
+                      className="impact-row"
+                      onClick={() => openDoc(c.id)}
+                    >
+                      <strong>{book.docs?.[c.id]?.title || c.id}</strong>
+                      <small>{(c.reasons || []).join(" · ")}</small>
+                    </button>
+                  ))}
+                </>
+              ) : (
+                <small className="muted">Local work design restored.</small>
+              )}
+            </div>
+          )}
+          <div className="history-list">
+            {(draft.history || []).slice(0, 20).map((entry: any) => {
+              const matchesDoc =
+                Boolean(docId) &&
+                (entry.id === docId ||
+                  (Array.isArray(entry.ids) && entry.ids.includes(docId)));
+              return (
+                <div key={entry.revision} className="row history-row">
+                  <span>
+                    <strong>r{entry.revision}</strong> · {entry.label}
+                  </span>
+                  {matchesDoc && (
+                    <button
+                      className="ghost-sm"
+                      disabled={busy || Boolean(branch) || dirty}
+                      title={
+                        branch
+                          ? "Return to active edition to restore a work checkpoint"
+                          : dirty
+                            ? "Save or discard uncommitted edits before restoring a work checkpoint"
+                            : `Restore this work's design from r${entry.revision}`
+                      }
+                      onClick={() => restoreWork(entry.revision)}
+                    >
+                      Restore work
+                    </button>
+                  )}
+                </div>
+              );
+            })}
           </div>
         </>
       )}

@@ -30,8 +30,41 @@ export function volumeComposer() {
       toc: any[] = [],
       counts = new Map<string, number>(),
       index = new Map<string, Set<string>>();
-    const roman = (n: number) =>
-      ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X"][n] || String(n + 1);
+    const romanNumerals = [
+      "I",
+      "II",
+      "III",
+      "IV",
+      "V",
+      "VI",
+      "VII",
+      "VIII",
+      "IX",
+      "X",
+    ];
+    const roman = (n: number) => romanNumerals[n] || String(n + 1);
+    function parseDestination(pageRef: unknown) {
+      if (typeof pageRef === "number") return pageRef > 0 ? pageRef : undefined;
+      const first = String(pageRef ?? "").split(",")[0].trim();
+      if (!first) return undefined;
+      const dot = first.indexOf("·");
+      if (dot >= 0) {
+        const volPart = first.slice(0, dot).trim();
+        const folio = Number(first.slice(dot + 1).trim());
+        if (!Number.isFinite(folio) || folio <= 0) return undefined;
+        const romanIdx = romanNumerals.indexOf(volPart);
+        const volNum = Number(volPart);
+        const volume =
+          romanIdx >= 0
+            ? romanIdx
+            : Number.isInteger(volNum) && volNum > 0
+              ? volNum - 1
+              : -1;
+        return volume >= 0 ? { volume, folio } : folio;
+      }
+      const n = Number(first);
+      return Number.isFinite(n) && n > 0 ? n : undefined;
+    }
     const rows = Math.max(1, Math.floor((base.h - 2 * base.margin - 56) / 21));
     function generated(kind: string): Page {
       const folio = pages.length + 1;
@@ -314,10 +347,7 @@ export function volumeComposer() {
             color: font ? base.accent : base.ink,
             w: fonts[font].getAdvanceWidth(text, size),
             tracking: 0,
-            destination:
-              typeof entry.page === "number"
-                ? entry.page
-                : Number(String(entry.page).split(",")[0]) || undefined,
+            destination: parseDestination(entry.page),
           });
         }
         if (!r) label(kind, x, base.margin + 20, 22, 1);
@@ -402,7 +432,18 @@ export function volumeComposer() {
 }
 export function spread(pages: Page[], target: Page) {
   const at = pages.indexOf(target);
-  if (at <= 0) return pages.slice(0, 1);
+  if (at < 0) return pages.slice(0, 1);
+  if (typeof target.folio === "number") {
+    if (target.folio % 2 === 0) {
+      return pages[at + 1]?.folio === target.folio + 1
+        ? [target, pages[at + 1]]
+        : [target];
+    }
+    return pages[at - 1]?.folio === target.folio - 1
+      ? [pages[at - 1], target]
+      : [target];
+  }
+  if (at === 0) return pages.slice(0, 1);
   const start = at % 2 ? at : at - 1;
   return pages.slice(start, start + 2);
 }

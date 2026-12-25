@@ -87,6 +87,7 @@ pub async fn list(pool: &PgPool, uid: &str) -> Res {
 
 pub async fn freeze(pool: &PgPool, uid: &str, a: &V, s: &V, source: &V) -> Res {
     let mut items = vec![];
+    let mut seen_jobs = HashSet::new();
     let mut interiors = HashSet::new();
     let mut ends = HashSet::new();
     let mut masks = HashSet::new();
@@ -95,6 +96,9 @@ pub async fn freeze(pool: &PgPool, uid: &str, a: &V, s: &V, source: &V) -> Res {
     let rev = s["revision"].as_i64().ok_or("Missing revision")?;
     for job in a["ids"].as_array().ok_or("Supply output job IDs")? {
         let name = job.as_str().ok_or("Invalid job ID")?;
+        if !seen_jobs.insert(name.to_string()) {
+            continue;
+        }
         let row = sqlx::query(
             "SELECT request, result FROM pw_jobs WHERE id = $1 AND publication = $2 AND rev = $3 AND status = 'complete'",
         )
@@ -112,10 +116,12 @@ pub async fn freeze(pool: &PgPool, uid: &str, a: &V, s: &V, source: &V) -> Res {
             return Err("Use whole-volume outputs".into());
         }
         let component = request["component"].as_str().unwrap_or("interior");
-        if component == "mask" {
+        let sha256 = key(&output, "sha256")?;
+        if component == "mask" && request["format"].as_str().unwrap_or("pdf") == "pdf" {
             masks.insert(v);
         }
         if matches!(request["format"].as_str(), Some("x4" | "x1a")) {
+            key(&output, "profileHash")?;
             if component == "interior" {
                 interiors.insert(v);
             }
@@ -132,7 +138,7 @@ pub async fn freeze(pool: &PgPool, uid: &str, a: &V, s: &V, source: &V) -> Res {
             "request": request,
             "ink": output["ink"],
             "profileHash": output["profileHash"],
-            "sha256": key(&output, "sha256")?,
+            "sha256": sha256,
             "url": output["url"],
             "pages": output["pages"]
         }));
@@ -148,7 +154,8 @@ pub async fn freeze(pool: &PgPool, uid: &str, a: &V, s: &V, source: &V) -> Res {
         if spec["spot"].as_str().is_some_and(|name| !name.is_empty()) && !masks.contains(&v) {
             return Err("Missing finishing plate".into());
         }
-        if spec["spine"].is_number() && (!covers.contains(&v) || !spec["confirmation"].is_object())
+        if spec["spine"].as_f64().is_some_and(|w| w > 0.0)
+            && (!covers.contains(&v) || !spec["confirmation"].is_object())
         {
             return Err("Confirm cover and include its PDF/X job".into());
         }

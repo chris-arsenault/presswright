@@ -553,8 +553,7 @@ label select {
   padding: 18px;
   border-radius: 8px;
 }
-.production section button {
-  display: block;
+.production section:not(.prod-card) button {
   text-align: left;
   overflow-wrap: anywhere;
 }
@@ -1598,8 +1597,259 @@ a.brand {
 .sync-card { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; background: #faf9f6; display: flex; flex-direction: column; gap: 6px; }
 .upload-chip { display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; border-radius: 6px; cursor: pointer; font-size: 12px; }
 .diff-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; font-size: 12px; }
-.diff-pair del { background: #fee2e2; color: #7f1d1d; padding: 6px; border-radius: 4px; text-decoration: none; }
-.diff-pair ins { background: #dcfce7; color: #14532d; padding: 6px; border-radius: 4px; text-decoration: none; }
-.issue-row.clickable { width: 100%; text-align: left; border: 1px solid var(--line); background: #fff; padding: 6px 8px; border-radius: 6px; cursor: pointer; }
-.issue-row.clickable:hover { border-color: var(--red); }
+
+/* ── Pass-3 Studio Polish & Missing Interaction Styles ────────────────────── */
+.crumb-pub {
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.anchor-hi {
+  position: absolute;
+  pointer-events: none;
+  border-radius: 2px;
+  transition: opacity 0.14s ease;
+  z-index: 3;
+}
+.float-pill.text-pill {
+  top: auto;
+  padding: 3px 6px;
+  gap: 3px;
+}
+.float-pill.text-pill button svg.lucide {
+  width: 14px;
+  height: 14px;
+}
+.inline-popover strong {
+  font-size: 12.5px;
+  color: #201e1c;
+}
+.jump-item.active,
+.jump-item[aria-selected="true"] {
+  background: #faf5ef;
+  box-shadow: inset 3px 0 0 var(--red);
+  color: #201e1c;
+}
+.sandbox-bar.ok {
+  background: #e9f5f0;
+  border-bottom-color: #b7dccb;
+  color: #144d3c;
+}
+.warn-line svg.lucide {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: #b45309;
+}
+.warn-line strong {
+  color: #7c2d12;
+}
+.drag-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  box-shadow: 0 2px 8px #00000018;
+}
+.lock-ic {
+  width: 14px;
+  height: 14px;
+  color: var(--red);
+  flex: none;
+}
+.warn-dot {
+  background: #fef3c7;
+  color: #9a3412;
+  border: 1px solid #f59e0b66;
+  font-weight: 600;
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 99px;
+}
+.sb-actions {
+  justify-content: flex-start;
+  gap: 4px;
+  flex-wrap: wrap;
+  border-top: 1px solid #f0ede7;
+  padding-top: 6px;
+  margin-top: auto;
+}
+.page-tile .wrap-chips .ghost-sm:hover {
+  border-color: var(--red);
+  color: #191716;
+}
+.proof-thumb {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  overflow: hidden;
+  background: #fff;
+  margin: 4px 0;
+}
+.proof-thumb img {
+  display: block;
+  width: 100%;
+  max-height: 220px;
+  object-fit: contain;
+}
+.replies {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
+.reply {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 7px 9px;
+  background: #fff;
+  border: 1px solid #eeeae2;
+  border-radius: 6px;
+  font-size: 12.5px;
+}
+.reply strong {
+  font-size: 11.5px;
+  color: #3a3632;
+}
+.reply p {
+  margin: 0;
+  font-size: 12.5px;
+  color: #4b4640;
+}
+.impact-box {
+  background: #faf9f6;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+}
+.impact-box img {
+  width: 100%;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  margin-top: 4px;
+}
+.history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 360px;
+  overflow: auto;
+}
+.readiness-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 4px 0 8px;
+}
+.readiness-list .row span {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  color: #54524c;
+}
+.preflight-box {
+  background: #faf9f6;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+  font-size: 12px;
+}
+.issue-row.clickable {
+  width: 100%;
+  justify-content: flex-start;
+  align-items: baseline;
+  text-align: left;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: #fff;
+  font-weight: 400;
+}
+.issue-row.clickable:hover {
+  border-color: var(--red);
+  background: #fdf5f2;
+}
+.issue-row.clickable.error {
+  border-left: 3px solid #b91c1c;
+}
+.issue-row.clickable.review {
+  border-left: 3px solid #d97706;
+}
+.jobs-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.prod-card .wrap-chips .compare-pane {
+  flex: 1 1 180px;
+  min-width: 160px;
+}
+.layer-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 4px 8px;
+  background: #faf9f6;
+}
+.upload-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 7px 10px;
+  border: 1px dashed #c8c1b4;
+  border-radius: 6px;
+  background: #fff;
+  color: var(--red);
+  font-weight: 500;
+  font-size: 12px;
+  text-transform: none;
+  margin: 0;
+  cursor: pointer;
+}
+.upload-btn:hover {
+  border-color: var(--red);
+  background: #fdf5f2;
+}
+.ot-panel input:not([type="checkbox"]):not([type="range"]):not([type="color"]) {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: #fff;
+  padding: 5px 8px;
+  font-size: 12px;
+}
+.diff-pair del,
+.diff-pair ins {
+  padding: 6px 8px;
+  border-radius: 5px;
+  text-decoration: none;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.diff-pair del {
+  background: #fdecec;
+  color: #8c2d23;
+}
+.diff-pair ins {
+  background: #e8f5ee;
+  color: #165b3c;
+}
+.rev-tag {
+  vertical-align: middle;
+  line-height: 1.4;
+}
 .inspect-stage { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 8px; }

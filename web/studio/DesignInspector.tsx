@@ -1,15 +1,17 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlignCenter,
   AlignJustify,
   AlignLeft,
   AlignRight,
   ArrowLeft,
+  ChevronLeft,
   ChevronRight,
   CornerDownRight,
   FileType,
   Lock,
   Plus,
+  RotateCcw,
   Sparkles,
   Square,
   Type,
@@ -17,7 +19,8 @@ import {
   Upload,
 } from "lucide-react";
 import { send, uploadAsset } from "../api";
-import { graphemes, names, style, styleSources } from "../engine";
+import { displayText, graphemes, names, style, styleSources } from "../engine";
+import { Inheritance } from "../Inheritance";
 import { promote } from "../templates";
 import { describe } from "../typography";
 import { useStudio } from "../store";
@@ -66,14 +69,52 @@ function removeLayerAtPath(layers: any[], path: string[]): any[] {
   );
 }
 
+function stripTemplateBindings(layers: any[]): any[] {
+  const strip = (items: any[]): any[] =>
+    items.map((layer) => {
+      delete layer.partIndex;
+      delete layer.anchorIndex;
+      delete layer.slotIndex;
+      if (Array.isArray(layer.children)) {
+        layer.children = strip(layer.children);
+      }
+      return layer;
+    });
+  return strip(structuredClone(Array.isArray(layers) ? layers : []));
+}
+
 const OT_FEATURES = ["liga", "dlig", "smcp", "onum", "lnum", "swsh", "kern", "tnum"] as const;
 const FALLBACK_MODES = ["margin", "overlay", "facing", "inline"] as const;
+const GRAPHEME_WINDOW = 48;
+const PARAGRAPH_STYLE_KEYS = [
+  "size",
+  "font",
+  "leading",
+  "tracking",
+  "before",
+  "after",
+  "indent",
+  "hanging",
+  "dropLines",
+  "align",
+  "lastAlign",
+  "hyphenate",
+  "keep",
+  "breakBefore",
+  "language",
+  "tabs",
+  "color",
+  "features",
+  "axes",
+] as const;
 
-export function DesignInspector() {
+export function DesignInspector({
+  activePage,
+  inventory,
+}: { activePage?: any; inventory?: Record<string, any> } = {}) {
   const {
     book,
     draft,
-    vol,
     docId,
     target,
     layerPath,
@@ -89,28 +130,71 @@ export function DesignInspector() {
 
   const [showOpenType, setShowOpenType] = useState(false);
   const [charIdx, setCharIdx] = useState(0);
+  const [editCluster, setEditCluster] = useState(false);
   const [showFonts, setShowFonts] = useState(false);
   const [specimenText, setSpecimenText] = useState("Umbra∴go · Shale☽ Veil · 1842 fi fl");
   const [specimenRes, setSpecimenRes] = useState<any>(null);
   const [newTplName, setNewTplName] = useState("");
   const [promoteOpen, setPromoteOpen] = useState(false);
   const [rankings, setRankings] = useState<any[] | null>(null);
-  const [scopeLevel, setScopeLevel] = useState<"Template" | "Section" | "Volume" | "Publication">("Section");
   const [bindingRepair, setBindingRepair] = useState<any[] | null>(null);
   const [newRefDoc, setNewRefDoc] = useState("");
   const [newIdxTerm, setNewIdxTerm] = useState("");
+  const [saveStyleOpen, setSaveStyleOpen] = useState(false);
+  const [newStyleName, setNewStyleName] = useState("");
+  const textSessionUndoRef = useRef(false);
+  const shortTitleSessionUndoRef = useRef(false);
 
   const activeOwner = target?.owner || docId;
   const doc = book?.docs?.[activeOwner];
 
   const allDocs = useMemo(() => Object.values(book?.docs || {}) as any[], [book]);
 
+  const bgAssets = useMemo(() => {
+    const workAssets = [
+      ...(doc?.art || []),
+      ...(doc?.slots || []).flatMap((sl: any) =>
+        [sl.asset, ...(sl.candidates || [])].filter(Boolean),
+      ),
+    ];
+    const bookAssets = allDocs.flatMap((d: any) => [
+      ...(d.art || []),
+      ...(d.slots || []).flatMap((sl: any) =>
+        [sl.asset, ...(sl.candidates || [])].filter(Boolean),
+      ),
+    ]);
+    return Array.from(new Set<string>([...workAssets, ...bookAssets].filter(Boolean)));
+  }, [allDocs, doc]);
+
+  useEffect(() => {
+    if (target?.letter != null) {
+      setCharIdx(target.letter);
+    }
+  }, [target?.letter, target?.part]);
+
+  useEffect(() => {
+    setEditCluster(false);
+  }, [target?.part, target?.letter]);
+
+  useEffect(() => {
+    textSessionUndoRef.current = false;
+  }, [activeOwner, target?.layer]);
+
+  useEffect(() => {
+    shortTitleSessionUndoRef.current = false;
+  }, [activeOwner, target?.layer, target?.note, target?.part]);
+
   if (!doc) return null;
   const t = style(doc, draft);
   const src = styleSources(doc, draft);
   const design = draft.design?.[activeOwner] || {};
-  const allFonts = [...names, ...(book.fonts || []), ...(draft.fonts || [])];
+  const allFonts = Array.from(
+    new Set([...names, ...(book.fonts || []), ...(draft.fonts || [])]),
+  );
   const namedTemplates = Object.keys(draft.templates || {});
+  const ownLayers: any[] | null = Array.isArray(design.layers) ? design.layers : null;
+  const templateLayers: any[] = Array.isArray(t.layers) ? t.layers : [];
+  const effectiveLayers: any[] = ownLayers ?? templateLayers;
 
   const fontMeta = (() => {
     try {
@@ -120,7 +204,12 @@ export function DesignInspector() {
     }
   })();
 
-  function addLayer(kind: "text" | "box", parentPath: string[] = []) {
+  function writableLayers(fromTemplate = false): any[] {
+    if (!fromTemplate && ownLayers) return ownLayers;
+    return stripTemplateBindings(templateLayers);
+  }
+
+  function addLayer(kind: "text" | "box", parentPath: string[] = [], fromTemplate = false) {
     const newItem =
       kind === "text"
         ? {
@@ -146,12 +235,13 @@ export function DesignInspector() {
             border: 0.75,
             exclude: !parentPath.length,
           };
+    const base = writableLayers(fromTemplate);
     const nextLayers = parentPath.length
-      ? updateLayerAtPath(design.layers || [], parentPath, (parent) => ({
+      ? updateLayerAtPath(base, parentPath, (parent) => ({
           ...parent,
           children: [...(parent.children || []), newItem],
         }))
-      : [...(design.layers || []), newItem];
+      : [...base, newItem];
     patchDoc(activeOwner, { layers: nextLayers }, `Add ${kind} container`);
     const nextPath = [...parentPath, newItem.id];
     setLayerPath(nextPath);
@@ -169,6 +259,7 @@ export function DesignInspector() {
         asset: f.name,
       });
       syncFromServer(await send("state", branch ? { alternative: branch } : {}));
+      (useStudio.getState() as any).triggerFontReload?.();
       setToast(`Uploaded & registered ${f.name}`);
     } catch (err: any) {
       setToast(err.message || String(err));
@@ -193,15 +284,41 @@ export function DesignInspector() {
 
   // ── 1. CONTEXTUAL CONTAINER / GROUP INSPECTOR ────────────────────────────
   if (target?.layer) {
-    const resolvedPath =
-      layerPath.length && layerPath.at(-1) === target.layer
-        ? layerPath
-        : findLayerPath(design.layers || [], target.layer) || [target.layer];
-    const layerObj = findLayerByPath(design.layers || [], resolvedPath);
+    let resolvedPath: string[] | null = null;
+    let layerObj: any = null;
+    let fromTemplate = false;
 
-    if (layerObj) {
+    if (ownLayers) {
+      const ownPath =
+        layerPath.length &&
+        layerPath.at(-1) === target.layer &&
+        findLayerByPath(ownLayers, layerPath)
+          ? layerPath
+          : findLayerPath(ownLayers, target.layer);
+      if (ownPath) {
+        resolvedPath = ownPath;
+        layerObj = findLayerByPath(ownLayers, ownPath);
+      }
+    }
+
+    if (!layerObj && templateLayers.length) {
+      const tplPath =
+        layerPath.length &&
+        layerPath.at(-1) === target.layer &&
+        findLayerByPath(templateLayers, layerPath)
+          ? layerPath
+          : findLayerPath(templateLayers, target.layer);
+      if (tplPath) {
+        resolvedPath = tplPath;
+        layerObj = findLayerByPath(templateLayers, tplPath);
+        fromTemplate = true;
+      }
+    }
+
+    if (layerObj && resolvedPath) {
+      const activePath = resolvedPath;
       const patchLayer = (patch: any, label = "Edit container", pushUndo = true) => {
-        const nextLayers = updateLayerAtPath(design.layers || [], resolvedPath, (cur) => ({
+        const nextLayers = updateLayerAtPath(writableLayers(fromTemplate), activePath, (cur) => ({
           ...cur,
           ...patch,
         }));
@@ -214,8 +331,8 @@ export function DesignInspector() {
             <button
               className="ghost-sm"
               onClick={() => {
-                if (resolvedPath.length > 1) {
-                  const parentPath = resolvedPath.slice(0, -1);
+                if (activePath.length > 1) {
+                  const parentPath = activePath.slice(0, -1);
                   setLayerPath(parentPath);
                   setTarget({ owner: activeOwner, layer: parentPath.at(-1), page: target.page });
                 } else {
@@ -224,18 +341,20 @@ export function DesignInspector() {
                 }
               }}
             >
-              <ArrowLeft /> {resolvedPath.length > 1 ? "Parent group" : "Work"}
+              <ArrowLeft /> {activePath.length > 1 ? "Parent group" : "Work"}
             </button>
-            <small>Container ({resolvedPath.length})</small>
+            <small>
+              Container ({activePath.length}){fromTemplate ? " · Template" : ""}
+            </small>
           </div>
 
           <div className="layer-crumb">
-            {resolvedPath.map((lid, idx) => (
+            {activePath.map((lid, idx) => (
               <button
                 key={lid}
                 className="ghost-sm"
                 onClick={() => {
-                  const sub = resolvedPath.slice(0, idx + 1);
+                  const sub = activePath.slice(0, idx + 1);
                   setLayerPath(sub);
                   setTarget({ owner: activeOwner, layer: lid, page: target.page });
                 }}
@@ -253,7 +372,16 @@ export function DesignInspector() {
                 rows={3}
                 placeholder="Optional text inside container…"
                 value={layerObj.text || ""}
-                onChange={(e) => patchLayer({ text: e.target.value || undefined }, "Edit container text", false)}
+                onChange={(e) => {
+                  if (!textSessionUndoRef.current) {
+                    snapshotUndo();
+                    textSessionUndoRef.current = true;
+                  }
+                  patchLayer({ text: e.target.value || undefined }, "Edit container text", false);
+                }}
+                onBlur={() => {
+                  textSessionUndoRef.current = false;
+                }}
               />
             </>
           )}
@@ -263,7 +391,10 @@ export function DesignInspector() {
               aria-label="Mount source passage"
               value={layerObj.sourcePart || ""}
               onChange={(e) =>
-                patchLayer({ sourcePart: e.target.value || undefined }, "Mount passage")
+                patchLayer(
+                  { sourcePart: e.target.value || undefined, partIndex: undefined },
+                  "Mount passage",
+                )
               }
             >
               <option value="">Free text / box</option>
@@ -322,10 +453,10 @@ export function DesignInspector() {
 
           <small className="section-head">Nested Children ({(layerObj.children || []).length})</small>
           <div className="row">
-            <button className="outline" onClick={() => addLayer("text", resolvedPath)}>
+            <button className="outline" onClick={() => addLayer("text", activePath, fromTemplate)}>
               <Type /> Child text
             </button>
-            <button className="outline" onClick={() => addLayer("box", resolvedPath)}>
+            <button className="outline" onClick={() => addLayer("box", activePath, fromTemplate)}>
               <Square /> Child box
             </button>
           </div>
@@ -334,7 +465,7 @@ export function DesignInspector() {
               <button
                 className="ghost-sm"
                 onClick={() => {
-                  const childPath = [...resolvedPath, child.id];
+                  const childPath = [...activePath, child.id];
                   setLayerPath(childPath);
                   setTarget({ owner: activeOwner, layer: child.id, page: target.page });
                 }}
@@ -346,7 +477,7 @@ export function DesignInspector() {
                 onClick={() =>
                   patchDoc(
                     activeOwner,
-                    { layers: removeLayerAtPath(design.layers || [], [...resolvedPath, child.id]) },
+                    { layers: removeLayerAtPath(writableLayers(fromTemplate), [...activePath, child.id]) },
                     "Remove child container",
                   )
                 }
@@ -361,7 +492,7 @@ export function DesignInspector() {
             onClick={() => {
               patchDoc(
                 activeOwner,
-                { layers: removeLayerAtPath(design.layers || [], resolvedPath) },
+                { layers: removeLayerAtPath(writableLayers(fromTemplate), activePath) },
                 "Remove container",
               );
               setLayerPath([]);
@@ -402,7 +533,13 @@ export function DesignInspector() {
               <button
                 key={mode}
                 className={(nSpec.mode || t.noteMode || "inline") === mode ? "active" : "outline"}
-                onClick={() => patchNote({ mode }, `Note ${mode}`)}
+                onClick={() => {
+                  const clearGeom =
+                    mode === "margin" || mode === "overlay" || mode === "inline"
+                      ? { width: null, x: null, y: null }
+                      : {};
+                  patchNote({ mode, ...clearGeom }, `Note ${mode}`);
+                }}
               >
                 {mode}
               </button>
@@ -542,11 +679,85 @@ export function DesignInspector() {
     const partId = target.part;
     const srcPart = (doc.parts || []).find((pt: any) => pt.id === partId);
     const pStyle = design.parts?.[partId] || {};
+    const paragraphStylesMap = t.paragraphStyles || draft.settings?.paragraphStyles || {};
+    const namedParagraphStyles = Object.keys(paragraphStylesMap);
+    const activeStyleName = pStyle.style || srcPart?.style || "";
+    const namedStyle = activeStyleName ? paragraphStylesMap[activeStyleName] || {} : {};
+    const mergedFeatures =
+      namedStyle.features || pStyle.features
+        ? { ...(namedStyle.features || {}), ...(pStyle.features || {}) }
+        : undefined;
+    const mergedAxes =
+      namedStyle.axes || pStyle.axes
+        ? { ...(namedStyle.axes || {}), ...(pStyle.axes || {}) }
+        : undefined;
+    const resolvedPartStyle = {
+      ...namedStyle,
+      ...pStyle,
+      ...(mergedFeatures ? { features: mergedFeatures } : {}),
+      ...(mergedAxes ? { axes: mergedAxes } : {}),
+    };
     const patchPart = (patch: any, label = "Style passage", pushUndo = true) =>
       patchDoc(activeOwner, { parts: { [partId]: patch } }, label, pushUndo);
-    const chars = srcPart ? graphemes(srcPart.body) : [];
+    const chars = srcPart ? graphemes(displayText(srcPart.body)) : [];
     const safeCharIdx = Math.min(Math.max(0, charIdx), Math.max(0, chars.length - 1));
     const letterOverride = pStyle.letters?.[safeCharIdx] || {};
+
+    const maxWinStart = Math.max(0, chars.length - GRAPHEME_WINDOW);
+    const winStart = Math.max(
+      0,
+      Math.min(maxWinStart, safeCharIdx - Math.floor(GRAPHEME_WINDOW / 2)),
+    );
+    const winEnd = Math.min(chars.length, winStart + GRAPHEME_WINDOW);
+    const visibleChars = chars.slice(winStart, winEnd);
+
+    const clusterCount = Number(target?.count || 1);
+    const hasLigatureCluster = clusterCount > 1;
+    const clusterStart = Math.min(
+      Math.max(0, target?.letter ?? safeCharIdx),
+      Math.max(0, chars.length - 1),
+    );
+    const clusterEnd = Math.min(chars.length, clusterStart + clusterCount);
+    const clusterText = chars.slice(clusterStart, clusterEnd).join("");
+    const ligaDisabled = resolvedPartStyle.features?.liga === false;
+    const curLanguage = resolvedPartStyle.language ?? t.language ?? "en-US";
+    const curTabs: number[] = Array.isArray(resolvedPartStyle.tabs) ? resolvedPartStyle.tabs : [];
+
+    const patchLetter = (patch: any, label: string, pushUndo = true) => {
+      if (
+        editCluster &&
+        hasLigatureCluster &&
+        safeCharIdx >= clusterStart &&
+        safeCharIdx < clusterEnd
+      ) {
+        const batch: Record<number, any> = {};
+        for (let i = clusterStart; i < clusterEnd; i++) {
+          batch[i] = patch;
+        }
+        patchPart({ letters: batch }, `${label} (cluster)`, pushUndo);
+      } else {
+        patchPart({ letters: { [safeCharIdx]: patch } }, label, pushUndo);
+      }
+    };
+
+    const saveNamedParagraphStyle = () => {
+      const name = newStyleName.trim();
+      if (!name) return;
+      const def: Record<string, any> = {};
+      for (const k of PARAGRAPH_STYLE_KEYS) {
+        if (resolvedPartStyle[k] !== undefined) def[k] = structuredClone(resolvedPartStyle[k]);
+      }
+      if (!Object.keys(def).length) {
+        def.size = t.size;
+        def.leading = t.leading;
+        def.align = t.align;
+      }
+      patchSettings({ paragraphStyles: { [name]: def } }, `Define paragraph style ${name}`);
+      patchPart({ style: name }, `Apply paragraph style ${name}`);
+      setNewStyleName("");
+      setSaveStyleOpen(false);
+      setToast(`Saved paragraph style "${name}"`);
+    };
 
     return (
       <div className="panel-stack">
@@ -557,20 +768,81 @@ export function DesignInspector() {
           <small>Passage · {partId}</small>
         </div>
 
+        <small className="section-head">Paragraph Style</small>
+        <div className="row">
+          <select
+            aria-label="Paragraph style"
+            value={activeStyleName}
+            onChange={(e) =>
+              patchPart({ style: e.target.value || null }, "Apply paragraph style")
+            }
+          >
+            <option value="">Direct styling</option>
+            {namedParagraphStyles.map((stName) => (
+              <option key={stName} value={stName}>
+                {stName}
+              </option>
+            ))}
+          </select>
+          <button
+            className="outline"
+            onClick={() => setSaveStyleOpen(!saveStyleOpen)}
+          >
+            Save as style
+          </button>
+        </div>
+        {saveStyleOpen && (
+          <div className="row">
+            <input
+              placeholder="Named style…"
+              value={newStyleName}
+              onChange={(e) => setNewStyleName(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && newStyleName.trim()) saveNamedParagraphStyle();
+              }}
+            />
+            <button
+              className="primary"
+              disabled={!newStyleName.trim()}
+              onClick={saveNamedParagraphStyle}
+            >
+              Save
+            </button>
+          </div>
+        )}
+
         <small className="section-head">Paragraph Typography</small>
         <div className="scrub-grid">
-          <Scrubber label="Size" value={Number(pStyle.size ?? t.size)} min={6.5} max={42} step={0.2} unit=" pt" onStart={snapshotUndo} onChange={(size) => patchPart({ size }, "Passage size", false)} />
-          <Scrubber label="Leading" value={Number(pStyle.leading ?? t.leading)} min={1.0} max={2.6} step={0.05} unit="×" onStart={snapshotUndo} onChange={(leading) => patchPart({ leading }, "Passage leading", false)} />
-          <Scrubber label="Tracking" value={Number(pStyle.tracking ?? 0)} min={-2} max={8} step={0.1} unit=" pt" onStart={snapshotUndo} onChange={(tracking) => patchPart({ tracking }, "Tracking", false)} />
-          <Scrubber label="Before" value={Number(pStyle.before ?? 0)} min={0} max={72} step={1} unit=" pt" onStart={snapshotUndo} onChange={(before) => patchPart({ before }, "Space before", false)} />
-          <Scrubber label="After" value={Number(pStyle.after ?? 0)} min={0} max={72} step={1} unit=" pt" onStart={snapshotUndo} onChange={(after) => patchPart({ after }, "Space after", false)} />
-          <Scrubber label="Indent" value={Number(pStyle.indent ?? t.indent ?? 0)} min={0} max={60} step={1} unit=" pt" onStart={snapshotUndo} onChange={(indent) => patchPart({ indent }, "Indent", false)} />
-          <Scrubber label="Hanging" value={Number(pStyle.hanging ?? 0)} min={0} max={60} step={1} unit=" pt" onStart={snapshotUndo} onChange={(hanging) => patchPart({ hanging }, "Hanging indent", false)} />
-          <Scrubber label="Drop Cap" value={Number(pStyle.dropLines ?? 0)} min={0} max={5} step={1} onStart={snapshotUndo} onChange={(dropLines) => patchPart({ dropLines }, "Drop cap", false)} />
+          <Scrubber label="Size" value={Number(resolvedPartStyle.size ?? t.size)} min={6.5} max={42} step={0.2} unit=" pt" onStart={snapshotUndo} onChange={(size) => patchPart({ size }, "Passage size", false)} />
+          <Scrubber label="Leading" value={Number(resolvedPartStyle.leading ?? t.leading)} min={1.0} max={2.6} step={0.05} unit="×" onStart={snapshotUndo} onChange={(leading) => patchPart({ leading }, "Passage leading", false)} />
+          <Scrubber label="Tracking" value={Number(resolvedPartStyle.tracking ?? 0)} min={-2} max={8} step={0.1} unit=" pt" onStart={snapshotUndo} onChange={(tracking) => patchPart({ tracking }, "Tracking", false)} />
+          <Scrubber label="Before" value={Number(resolvedPartStyle.before ?? 0)} min={0} max={72} step={1} unit=" pt" onStart={snapshotUndo} onChange={(before) => patchPart({ before }, "Space before", false)} />
+          <Scrubber label="After" value={Number(resolvedPartStyle.after ?? 0)} min={0} max={72} step={1} unit=" pt" onStart={snapshotUndo} onChange={(after) => patchPart({ after }, "Space after", false)} />
+          <Scrubber label="Indent" value={Number(resolvedPartStyle.indent ?? t.indent ?? 0)} min={0} max={60} step={1} unit=" pt" onStart={snapshotUndo} onChange={(indent) => patchPart({ indent }, "Indent", false)} />
+          <Scrubber label="Hanging" value={Number(resolvedPartStyle.hanging ?? 0)} min={0} max={60} step={1} unit=" pt" onStart={snapshotUndo} onChange={(hanging) => patchPart({ hanging }, "Hanging indent", false)} />
+          <Scrubber label="Drop Cap" value={Number(resolvedPartStyle.dropLines ?? 0)} min={0} max={5} step={1} onStart={snapshotUndo} onChange={(dropLines) => patchPart({ dropLines }, "Drop cap", false)} />
+          <Scrubber
+            label="Tab Stop"
+            value={Number(curTabs[0] ?? 0)}
+            min={0}
+            max={400}
+            step={2}
+            unit=" pt"
+            onStart={snapshotUndo}
+            onChange={(val) => {
+              if (val <= 0 && curTabs.length <= 1) {
+                patchPart({ tabs: null }, "Clear tab stop", false);
+              } else {
+                const next = curTabs.length ? [...curTabs] : [val];
+                next[0] = val;
+                patchPart({ tabs: next }, "Tab stop", false);
+              }
+            }}
+          />
         </div>
 
         <Segmented
-          value={pStyle.align || t.align || "left"}
+          value={resolvedPartStyle.align || t.align || "left"}
           onChange={(align) => patchPart({ align }, `Align ${align}`)}
           options={[
             { value: "left", label: "Left", icon: <AlignLeft /> },
@@ -580,26 +852,89 @@ export function DesignInspector() {
           ]}
         />
 
+        <small className="section-head">Last Line Alignment</small>
+        <Segmented
+          value={resolvedPartStyle.lastAlign || ""}
+          source={pStyle.lastAlign ? "Work" : undefined}
+          onReset={() => patchPart({ lastAlign: null }, "Reset last line alignment")}
+          onChange={(val) =>
+            patchPart(
+              { lastAlign: val || null },
+              val ? `Last line ${val}` : "Reset last line alignment",
+            )
+          }
+          options={[
+            { value: "", label: "Auto" },
+            { value: "left", label: "Left", icon: <AlignLeft /> },
+            { value: "center", label: "Center", icon: <AlignCenter /> },
+            { value: "right", label: "Right", icon: <AlignRight /> },
+            { value: "justify", label: "Justify", icon: <AlignJustify /> },
+          ]}
+        />
+
         <div className="row wrap-chips">
           <button
-            className={pStyle.hyphenate ? "active" : "outline"}
-            onClick={() => patchPart({ hyphenate: !pStyle.hyphenate }, "Toggle hyphenate")}
+            className={resolvedPartStyle.hyphenate ? "active" : "outline"}
+            onClick={() => patchPart({ hyphenate: !resolvedPartStyle.hyphenate }, "Toggle hyphenate")}
           >
             Hyphenate
           </button>
           <button
-            className={pStyle.keep ? "active" : "outline"}
-            onClick={() => patchPart({ keep: !pStyle.keep }, "Toggle keep")}
+            className={curLanguage === "en-US" ? "active" : "outline"}
+            title="Toggle passage language (en-US / none)"
+            onClick={() =>
+              patchPart(
+                { language: curLanguage === "en-US" ? "none" : "en-US" },
+                curLanguage === "en-US" ? "Language none" : "Language en-US",
+              )
+            }
+          >
+            {curLanguage === "en-US" ? "en-US" : "none"}
+          </button>
+          <button
+            className={resolvedPartStyle.keep ? "active" : "outline"}
+            onClick={() => patchPart({ keep: !resolvedPartStyle.keep }, "Toggle keep")}
           >
             Keep together
           </button>
           <button
-            className={pStyle.breakBefore ? "active" : "outline"}
-            onClick={() => patchPart({ breakBefore: !pStyle.breakBefore }, "Toggle break before")}
+            className={resolvedPartStyle.breakBefore ? "active" : "outline"}
+            onClick={() => patchPart({ breakBefore: !resolvedPartStyle.breakBefore }, "Toggle break before")}
           >
             Page break before
           </button>
         </div>
+
+        {hasLigatureCluster && (
+          <div className="warn-line" style={{ flexDirection: "column", alignItems: "stretch" }}>
+            <span>
+              Ligature cluster &ldquo;{clusterText}&rdquo; ({clusterCount} graphemes)
+            </span>
+            <div className="row wrap-chips">
+              <button
+                className={ligaDisabled ? "active" : "outline"}
+                onClick={() =>
+                  patchPart(
+                    { features: { liga: ligaDisabled ? true : false } },
+                    ligaDisabled ? "Enable ligatures" : "Disable ligatures",
+                  )
+                }
+              >
+                {ligaDisabled ? "Enable liga" : "Disable liga"}
+              </button>
+              <button
+                className={editCluster ? "active" : "outline"}
+                onClick={() => {
+                  const next = !editCluster;
+                  setEditCluster(next);
+                  if (next) setShowOpenType(true);
+                }}
+              >
+                {editCluster ? "Editing cluster" : "Edit as cluster"}
+              </button>
+            </div>
+          </div>
+        )}
 
         <button className="outline" onClick={() => setShowOpenType(!showOpenType)}>
           <Sparkles /> {showOpenType ? "Hide" : "Show"} OpenType, Axes &amp; Graphemes
@@ -610,7 +945,7 @@ export function DesignInspector() {
             <small className="section-head">OpenType Features</small>
             <div className="row wrap-chips">
               {OT_FEATURES.map((tag) => {
-                const on = !!pStyle.features?.[tag];
+                const on = !!resolvedPartStyle.features?.[tag];
                 return (
                   <button
                     key={tag}
@@ -633,7 +968,7 @@ export function DesignInspector() {
                     <Scrubber
                       key={tag}
                       label={tag}
-                      value={Number(pStyle.axes?.[tag] ?? ax.default ?? ax.min)}
+                      value={Number(resolvedPartStyle.axes?.[tag] ?? ax.default ?? ax.min)}
                       min={Number(ax.min ?? 0)}
                       max={Number(ax.max ?? 1000)}
                       step={1}
@@ -649,32 +984,67 @@ export function DesignInspector() {
 
             {chars.length > 0 && (
               <>
-                <small className="section-head">
-                  Grapheme #{safeCharIdx + 1}: &ldquo;{chars[safeCharIdx]}&rdquo;
-                </small>
+                <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
+                  <small className="section-head" style={{ margin: 0 }}>
+                    Grapheme #{safeCharIdx + 1}/{chars.length}: &ldquo;{chars[safeCharIdx]}&rdquo;
+                  </small>
+                  {chars.length > GRAPHEME_WINDOW && (
+                    <div className="row" style={{ gap: 4 }}>
+                      <button
+                        className="ghost-sm"
+                        title="Previous 48 graphemes"
+                        aria-label="Previous graphemes"
+                        disabled={winStart <= 0}
+                        onClick={() => setCharIdx(Math.max(0, safeCharIdx - GRAPHEME_WINDOW))}
+                      >
+                        <ChevronLeft />
+                      </button>
+                      <small>
+                        {winStart + 1}–{winEnd}
+                      </small>
+                      <button
+                        className="ghost-sm"
+                        title="Next 48 graphemes"
+                        aria-label="Next graphemes"
+                        disabled={winEnd >= chars.length}
+                        onClick={() =>
+                          setCharIdx(Math.min(chars.length - 1, safeCharIdx + GRAPHEME_WINDOW))
+                        }
+                      >
+                        <ChevronRight />
+                      </button>
+                    </div>
+                  )}
+                </div>
                 <div className="grapheme-strip">
-                  {chars.slice(0, 48).map((ch, idx) => (
-                    <button
-                      key={idx}
-                      className={idx === safeCharIdx ? "active" : ""}
-                      onClick={() => setCharIdx(idx)}
-                    >
-                      {ch === " " ? "·" : ch}
-                    </button>
-                  ))}
+                  {visibleChars.map((ch, offset) => {
+                    const idx = winStart + offset;
+                    const inActiveCluster =
+                      editCluster &&
+                      hasLigatureCluster &&
+                      idx >= clusterStart &&
+                      idx < clusterEnd;
+                    return (
+                      <button
+                        key={idx}
+                        className={idx === safeCharIdx || inActiveCluster ? "active" : ""}
+                        onClick={() => setCharIdx(idx)}
+                      >
+                        {ch === " " ? "·" : ch}
+                      </button>
+                    );
+                  })}
                 </div>
                 <div className="scrub-grid">
                   <Scrubber
                     label="Char Pt"
-                    value={Number(letterOverride.size ?? pStyle.size ?? t.size)}
+                    value={Number(letterOverride.size ?? resolvedPartStyle.size ?? t.size)}
                     min={6}
                     max={72}
                     step={0.5}
                     unit=" pt"
                     onStart={snapshotUndo}
-                    onChange={(size) =>
-                      patchPart({ letters: { [safeCharIdx]: { size } } }, "Char size", false)
-                    }
+                    onChange={(size) => patchLetter({ size }, "Char size", false)}
                   />
                   <Scrubber
                     label="Kern"
@@ -684,9 +1054,7 @@ export function DesignInspector() {
                     step={0.2}
                     unit=" pt"
                     onStart={snapshotUndo}
-                    onChange={(kern) =>
-                      patchPart({ letters: { [safeCharIdx]: { kern } } }, "Char kern", false)
-                    }
+                    onChange={(kern) => patchLetter({ kern }, "Char kern", false)}
                   />
                   <Scrubber
                     label="Raise"
@@ -696,9 +1064,7 @@ export function DesignInspector() {
                     step={0.5}
                     unit=" pt"
                     onStart={snapshotUndo}
-                    onChange={(raise) =>
-                      patchPart({ letters: { [safeCharIdx]: { raise } } }, "Baseline shift", false)
-                    }
+                    onChange={(raise) => patchLetter({ raise }, "Baseline shift", false)}
                   />
                   <Scrubber
                     label="Scale"
@@ -708,9 +1074,7 @@ export function DesignInspector() {
                     step={0.05}
                     unit="×"
                     onStart={snapshotUndo}
-                    onChange={(scale) =>
-                      patchPart({ letters: { [safeCharIdx]: { scale } } }, "Char scale", false)
-                    }
+                    onChange={(scale) => patchLetter({ scale }, "Char scale", false)}
                   />
                   <Scrubber
                     label="Angle"
@@ -720,9 +1084,7 @@ export function DesignInspector() {
                     step={1}
                     unit="°"
                     onStart={snapshotUndo}
-                    onChange={(angle) =>
-                      patchPart({ letters: { [safeCharIdx]: { angle } } }, "Char angle", false)
-                    }
+                    onChange={(angle) => patchLetter({ angle }, "Char angle", false)}
                   />
                   <Scrubber
                     label="Outline"
@@ -732,10 +1094,34 @@ export function DesignInspector() {
                     step={0.2}
                     unit=" pt"
                     onStart={snapshotUndo}
-                    onChange={(outline) =>
-                      patchPart({ letters: { [safeCharIdx]: { outline } } }, "Char outline", false)
-                    }
+                    onChange={(outline) => patchLetter({ outline }, "Char outline", false)}
                   />
+                </div>
+                <SwatchPicker
+                  label="Char Ink"
+                  value={letterOverride.color || resolvedPartStyle.color || t.ink}
+                  source={letterOverride.color ? "Work" : undefined}
+                  onReset={() => patchLetter({ color: null }, "Reset char ink")}
+                  onChange={(color) => patchLetter({ color }, "Char ink")}
+                />
+                <div className="row">
+                  <select
+                    aria-label="Grapheme typeface"
+                    value={letterOverride.font ?? ""}
+                    onChange={(e) =>
+                      patchLetter(
+                        { font: e.target.value === "" ? null : Number(e.target.value) },
+                        "Char typeface",
+                      )
+                    }
+                  >
+                    <option value="">Inherit passage typeface</option>
+                    {allFonts.map((fontName, i) => (
+                      <option key={fontName} value={i}>
+                        {fontName.replace(/\.(ttf|otf)$/i, "").replace(/_/g, " ")}
+                      </option>
+                    ))}
+                  </select>
                 </div>
               </>
             )}
@@ -837,38 +1223,12 @@ export function DesignInspector() {
   }
 
   // ── 4. DEFAULT WORK / PAGE INSPECTOR ─────────────────────────────────────
-  const scopeCount = (() => {
-    const order = draft.orders?.[vol] || [];
-    if (scopeLevel === "Publication") return allDocs.length;
-    if (scopeLevel === "Volume") return order.length;
-    if (scopeLevel === "Section")
-      return allDocs.filter((d) => (d.group_id || d.group) === (doc.group_id || doc.group)).length;
-    const tpl = design.template || doc.kind;
-    return allDocs.filter((d) => (draft.design?.[d.id]?.template || d.kind) === tpl).length;
-  })();
-
-  function propagateDesignToScope() {
-    const sharedPatch: Record<string, any> = {};
-    for (const k of ["font", "size", "leading", "align", "gap", "indent", "margin", "columns", "ink", "accent", "paper"]) {
-      if (design[k] !== undefined) sharedPatch[k] = design[k];
-    }
-    if (!Object.keys(sharedPatch).length) {
-      setToast("No local overrides to propagate");
-      return;
-    }
-    if (scopeLevel === "Publication") {
-      patchSettings(sharedPatch, "Promote styles to Publication");
-    } else if (scopeLevel === "Volume") {
-      patchSettings({ volumeStyles: { [vol]: sharedPatch } }, `Promote styles to Volume ${vol + 1}`);
-    } else if (scopeLevel === "Section") {
-      const key = doc.group_id || doc.group || "Works";
-      patchSettings({ sectionStyles: { [key]: sharedPatch } }, `Promote styles to ${key}`);
-    } else {
-      const tpl = design.template || doc.kind;
-      patchTemplates({ [tpl]: sharedPatch }, `Promote styles to template ${tpl}`);
-    }
-    setToast(`Promoted overrides to ${scopeLevel} (${scopeCount} works)`);
-  }
+  const actualFirst = inventory?.[activeOwner]?.firstFolio || activePage?.folio || 1;
+  const actualPages = inventory?.[activeOwner]?.pages || t.extent || 2;
+  const backgroundOptions =
+    t.background && !bgAssets.includes(t.background)
+      ? [t.background, ...bgAssets]
+      : bgAssets;
 
   return (
     <div className="panel-stack">
@@ -976,7 +1336,7 @@ export function DesignInspector() {
                 margin: t.margin,
                 columns: t.columns,
                 wrap: t.wrap,
-                ...(design.layers?.length ? { layers: promote(design.layers, doc) } : {}),
+                ...(effectiveLayers.length ? { layers: promote(effectiveLayers, doc) } : {}),
               };
               patchTemplates({ [name]: tplBody }, `Define template ${name}`);
               patchDoc(activeOwner, { template: name }, `Apply template ${name}`);
@@ -1002,7 +1362,25 @@ export function DesignInspector() {
         ]}
       />
 
-      <small className="section-head">Typography</small>
+      <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
+        <small className="section-head" style={{ margin: 0 }}>
+          Typography
+          {src.font && src.font !== "Default" && (
+            <i className="origin-dot" title={`Inherited from ${src.font}`} style={{ marginLeft: 5 }}>
+              {src.font[0]}
+            </i>
+          )}
+        </small>
+        {src.font === "Work" && (
+          <button
+            className="ghost-sm"
+            title="Reset typeface to inherited"
+            onClick={() => patchDoc(activeOwner, { font: null }, "Reset typeface")}
+          >
+            <RotateCcw /> Reset
+          </button>
+        )}
+      </div>
       <div className="font-pills">
         {allFonts.map((fontName, i) => (
           <button
@@ -1112,11 +1490,64 @@ export function DesignInspector() {
       <div className="scrub-grid">
         <Scrubber label="Margin" value={Number(t.margin)} min={18} max={120} step={1} unit=" pt" source={src.margin} onStart={snapshotUndo} onChange={(margin) => patchDoc(activeOwner, { margin }, "Margin", false)} onReset={() => patchDoc(activeOwner, { margin: null }, "Reset margin")} />
         <Scrubber label="Columns" value={Number(t.columns || 1)} min={1} max={4} step={1} source={src.columns} onStart={snapshotUndo} onChange={(columns) => patchDoc(activeOwner, { columns }, "Columns", false)} onReset={() => patchDoc(activeOwner, { columns: null }, "Reset columns")} />
+        <Scrubber label="Channel" value={Number(t.channel ?? 14)} min={4} max={48} step={1} unit=" pt" source={src.channel} onStart={snapshotUndo} onChange={(channel) => patchDoc(activeOwner, { channel }, "Column gap", false)} onReset={() => patchDoc(activeOwner, { channel: null }, "Reset column gap")} />
         <Scrubber label="Extent" value={Number(t.extent || 0)} min={0} max={24} step={1} unit=" pp" source={src.extent} onStart={snapshotUndo} onChange={(extent) => patchDoc(activeOwner, { extent: extent || null }, "Page budget", false)} />
         <Scrubber label="Min Pt" value={Number(t.minimumSize || 0)} min={0} max={18} step={0.5} unit=" pt" source={src.minimumSize} onStart={snapshotUndo} onChange={(minimumSize) => patchDoc(activeOwner, { minimumSize: minimumSize || null }, "Minimum type", false)} />
         <Scrubber label="Gap Pt" value={Number(t.separation ?? 18)} min={0} max={72} step={2} unit=" pt" source={src.separation} onStart={snapshotUndo} onChange={(separation) => patchDoc(activeOwner, { separation }, "Share gap", false)} />
         <Scrubber label="Bind Loss" value={Number(draft.settings?.bindingLoss ?? 24)} min={0} max={60} step={2} unit=" pt" onStart={snapshotUndo} onChange={(bindingLoss) => patchSettings({ bindingLoss }, "Binding loss overlay", false)} />
       </div>
+
+      <div className="row">
+        <input
+          aria-label="Running head short title"
+          placeholder={`Running head (${doc.title})`}
+          value={design.shortTitle ?? ""}
+          onChange={(e) => {
+            if (!shortTitleSessionUndoRef.current) {
+              snapshotUndo();
+              shortTitleSessionUndoRef.current = true;
+            }
+            patchDoc(
+              activeOwner,
+              { shortTitle: e.target.value || null },
+              "Running head title",
+              false,
+            );
+          }}
+          onBlur={() => {
+            shortTitleSessionUndoRef.current = false;
+          }}
+        />
+        {design.shortTitle && (
+          <button
+            className="ghost-sm"
+            title="Reset short title"
+            onClick={() => {
+              shortTitleSessionUndoRef.current = false;
+              patchDoc(activeOwner, { shortTitle: null }, "Reset short title");
+            }}
+          >
+            <RotateCcw />
+          </button>
+        )}
+      </div>
+
+      <small className="section-head">Default Note Mode</small>
+      <Segmented
+        value={t.noteMode || "inline"}
+        source={src.noteMode}
+        onReset={() => patchDoc(activeOwner, { noteMode: null }, "Reset note mode")}
+        onChange={(noteMode) => patchDoc(activeOwner, { noteMode }, `Default notes ${noteMode}`)}
+        options={[
+          { value: "inline", label: "Inline" },
+          { value: "margin", label: "Margin" },
+          { value: "overlay", label: "Overlay" },
+          { value: "facing", label: "Facing" },
+          { value: "foot", label: "Foot" },
+          { value: "end", label: "End" },
+          { value: "hidden", label: "Hide" },
+        ]}
+      />
 
       <div className="row wrap-chips">
         <button className={t.multiWrap ? "active" : "outline"} onClick={() => patchDoc(activeOwner, { multiWrap: !t.multiWrap }, "Toggle dual-side wrap")}>
@@ -1142,7 +1573,7 @@ export function DesignInspector() {
               {
                 geometryLock: design.geometryLock
                   ? null
-                  : { first: 1, pages: t.extent || 2, allowPadding: true },
+                  : { first: actualFirst, pages: actualPages, allowPadding: true },
               },
               "Toggle locked spread",
             )
@@ -1152,23 +1583,143 @@ export function DesignInspector() {
         </button>
       </div>
 
+      {design.geometryLock && (
+        <div className="ot-panel">
+          <div className="scrub-grid">
+            <Scrubber
+              label="First p."
+              value={Number(design.geometryLock.first ?? actualFirst)}
+              min={1}
+              max={999}
+              step={1}
+              onStart={snapshotUndo}
+              onChange={(first) =>
+                patchDoc(
+                  activeOwner,
+                  { geometryLock: { ...design.geometryLock, first } },
+                  "Lock first page",
+                  false,
+                )
+              }
+            />
+            <Scrubber
+              label="Pages"
+              value={Number(design.geometryLock.pages ?? actualPages)}
+              min={1}
+              max={64}
+              step={1}
+              unit=" pp"
+              onStart={snapshotUndo}
+              onChange={(pages) =>
+                patchDoc(
+                  activeOwner,
+                  { geometryLock: { ...design.geometryLock, pages } },
+                  "Lock page count",
+                  false,
+                )
+              }
+            />
+          </div>
+          <div className="row wrap-chips">
+            <button
+              className={design.geometryLock.allowPadding ? "active" : "outline"}
+              onClick={() =>
+                patchDoc(
+                  activeOwner,
+                  {
+                    geometryLock: {
+                      ...design.geometryLock,
+                      allowPadding: !design.geometryLock.allowPadding,
+                    },
+                  },
+                  "Toggle lock padding",
+                )
+              }
+            >
+              Allow padding
+            </button>
+          </div>
+        </div>
+      )}
+
       <small className="section-head">Ink &amp; Stock</small>
       <SwatchPicker label="Ink" value={t.ink} source={src.ink} onReset={() => patchDoc(activeOwner, { ink: null }, "Reset ink")} onChange={(ink) => patchDoc(activeOwner, { ink }, "Ink color")} />
       <SwatchPicker label="Accent" value={t.accent} source={src.accent} onReset={() => patchDoc(activeOwner, { accent: null }, "Reset accent")} onChange={(accent) => patchDoc(activeOwner, { accent }, "Accent color")} />
       <SwatchPicker label="Paper" value={t.paper} source={src.paper} onReset={() => patchDoc(activeOwner, { paper: null }, "Reset paper")} onChange={(paper) => patchDoc(activeOwner, { paper }, "Paper tint")} />
-
-      <small className="section-head">Containers</small>
       <div className="row">
-        <button className="outline" onClick={() => addLayer("text")}>
+        <select
+          aria-label="Page background image"
+          value={t.background || ""}
+          onChange={(e) =>
+            patchDoc(
+              activeOwner,
+              { background: e.target.value || null },
+              e.target.value ? "Set background asset" : "Clear background",
+            )
+          }
+        >
+          <option value="">No background image</option>
+          {backgroundOptions.map((a) => (
+            <option key={a} value={a}>
+              {a.split("/").pop() || a}
+            </option>
+          ))}
+        </select>
+        {t.background && (
+          <button
+            className="outline"
+            onClick={() =>
+              patchDoc(
+                activeOwner,
+                { background: src.background === "Work" ? null : "" },
+                "Clear background",
+              )
+            }
+          >
+            Clear
+          </button>
+        )}
+        {!t.background && design.background === "" && (
+          <button
+            className="ghost-sm"
+            title="Restore inherited background"
+            onClick={() => patchDoc(activeOwner, { background: null }, "Reset background")}
+          >
+            <RotateCcw />
+          </button>
+        )}
+      </div>
+
+      <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
+        <small className="section-head" style={{ margin: 0 }}>
+          Containers
+          {!ownLayers && templateLayers.length > 0 && (
+            <i className="origin-dot" title="Inherited from template" style={{ marginLeft: 5 }}>
+              T
+            </i>
+          )}
+        </small>
+        {src.layers === "Work" && (
+          <button
+            className="ghost-sm"
+            title="Reset containers to inherited"
+            onClick={() => patchDoc(activeOwner, { layers: null }, "Reset containers")}
+          >
+            <RotateCcw /> Reset
+          </button>
+        )}
+      </div>
+      <div className="row">
+        <button className="outline" onClick={() => addLayer("text", [], !ownLayers)}>
           <Type /> Add text box
         </button>
-        <button className="outline" onClick={() => addLayer("box")}>
+        <button className="outline" onClick={() => addLayer("box", [], !ownLayers)}>
           <Square /> Add panel
         </button>
       </div>
-      {(design.layers || []).length > 0 && (
+      {effectiveLayers.length > 0 && (
         <div className="layer-list">
-          {(design.layers || []).map((l: any) => (
+          {effectiveLayers.map((l: any) => (
             <div key={l.id} className="row layer-row">
               <button
                 className="ghost-sm"
@@ -1184,7 +1735,7 @@ export function DesignInspector() {
                 onClick={() =>
                   patchDoc(
                     activeOwner,
-                    { layers: design.layers.filter((x: any) => x.id !== l.id) },
+                    { layers: writableLayers(!ownLayers).filter((x: any) => x.id !== l.id) },
                     "Remove container",
                   )
                 }
@@ -1196,20 +1747,15 @@ export function DesignInspector() {
         </div>
       )}
 
-      <small className="section-head">Propagate Local Overrides</small>
-      <Segmented<"Template" | "Section" | "Volume" | "Publication">
-        value={scopeLevel}
-        onChange={setScopeLevel}
-        options={[
-          { value: "Template", label: "Tpl" },
-          { value: "Section", label: "Sec" },
-          { value: "Volume", label: "Vol" },
-          { value: "Publication", label: "Pub" },
-        ]}
+      <Inheritance
+        book={book}
+        s={draft}
+        id={activeOwner}
+        onPatchDoc={patchDoc}
+        onPatchSettings={patchSettings}
+        onPatchTemplates={patchTemplates}
+        onToast={setToast}
       />
-      <button className="outline" onClick={propagateDesignToScope}>
-        Apply local overrides to {scopeLevel} ({scopeCount} works)
-      </button>
     </div>
   );
 }

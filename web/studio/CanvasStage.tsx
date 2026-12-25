@@ -14,7 +14,7 @@ import {
   Send,
   X,
 } from "lucide-react";
-import { advance, displayText, graphemes, paint, style } from "../engine";
+import { advance, bindDocument, displayText, graphemes, paint, style } from "../engine";
 import { hit } from "../geometry";
 import { loadBitmap, send } from "../api";
 import { useStudio } from "../store";
@@ -107,6 +107,36 @@ function updateLayer(layers: any[], id: string, patch: any): any[] {
   });
 }
 
+function stripTemplateBindings(layers: any[]): any[] {
+  return layers.map((item) => {
+    const copy = { ...item };
+    delete copy.partIndex;
+    delete copy.anchorIndex;
+    delete copy.slotIndex;
+    if (Array.isArray(copy.children)) {
+      copy.children = stripTemplateBindings(copy.children);
+    }
+    return copy;
+  });
+}
+
+function hitOpAt(o: any, x: number, y: number): boolean {
+  if (o.destinationPart) {
+    return hit(
+      {
+        ...o,
+        x: o.x - 5,
+        y: o.y - 5,
+        w: (o.w || 0) + 10,
+        h: (o.h || 0.55) + 10,
+      },
+      x,
+      y,
+    );
+  }
+  return hit(o, x, y);
+}
+
 type DragState =
   | { kind: "note"; box: any; startPt: [number, number] }
   | { kind: "noteResize"; box: any; startPt: [number, number] }
@@ -114,15 +144,17 @@ type DragState =
   | { kind: "frameResize"; op: any; startPt: [number, number]; startH: number; startW: number }
   | { kind: "layerMove"; layerId: string; owner: string; startPt: [number, number]; ox: number; oy: number }
   | { kind: "layerResize"; layerId: string; owner: string; startPt: [number, number]; ow: number; oh: number }
-  | { kind: "layerRotate"; layerId: string; owner: string; cx: number; cy: number }
+  | { kind: "layerRotate"; layerId: string; owner: string; cx: number; cy: number; parentAngle: number }
   | { kind: "pin"; startPt: [number, number] };
 
 export function SpreadLeaf({
   page,
   scale = 1.7,
+  readonly = false,
 }: {
   page: any;
   scale?: number;
+  readonly?: boolean;
 }) {
   const {
     book,
@@ -136,6 +168,8 @@ export function SpreadLeaf({
     setCropMode,
     setPinDraft,
     setRail,
+    setVol,
+    openDoc,
     setPageIdx,
     setLayerPath,
     patchDoc,
@@ -145,8 +179,11 @@ export function SpreadLeaf({
     setToast,
   } = useStudio();
 
+  const leafRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const dragRef = useRef<DragState | null>(null);
+  const didMutateRef = useRef(false);
+  const lastWheelUndoRef = useRef(0);
   const downPt = useRef<[number, number]>([0, 0]);
   const [livePin, setLivePin] = useState<number[] | null>(null);
   const [noteDropZone, setNoteDropZone] = useState<string>("");
@@ -162,7 +199,7 @@ export function SpreadLeaf({
     const buf = document.createElement("canvas");
     const ctrl = new AbortController();
     const bleedOpts =
-      proofMode === "Bleed"
+      !readonly && proofMode === "Bleed"
         ? { bleed: Number(effective.bleed ?? 9), cropMarks: !!draft?.settings?.cropMarks }
         : undefined;
     paint(
@@ -189,18 +226,41 @@ export function SpreadLeaf({
       ctrl.abort();
       active = false;
     };
-  }, [page, scale, proofMode, effective.bleed, draft?.settings?.cropMarks, recordAssetDimensions]);
+  }, [page, scale, readonly, proofMode, effective.bleed, draft?.settings?.cropMarks, recordAssetDimensions]);
 
   const loss = draft?.settings?.bindingLoss ?? draft?.settings?.binding ?? 24;
-  const reading = proofMode === "Reading";
+  const reading = !readonly && proofMode === "Reading";
 
-  function normPt(e: React.PointerEvent): [number, number] {
-    const r = e.currentTarget.getBoundingClientRect();
+  function normPt(e: React.PointerEvent | React.MouseEvent): [number, number] {
+    const el = leafRef.current || (e.currentTarget as HTMLElement);
+    const r = el.getBoundingClientRect();
+    if (!r.width || !r.height) return [0, 0];
     return [(e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height];
   }
 
+  function ensureDragUndo() {
+    if (!didMutateRef.current) {
+      snapshotUndo();
+      didMutateRef.current = true;
+    }
+  }
+
+  function effectiveForOwner(owner: string) {
+    if (owner === (page.focus || page.id || docId)) return effective;
+    const doc = book?.docs?.[owner];
+    return doc ? style(doc, draft) : effective;
+  }
+
+  function layersForWrite(owner: string, layerId: string): any[] {
+    const own = draft.design?.[owner]?.layers;
+    if (own && findLayer(own, layerId)) return own;
+    const ownerEff = effectiveForOwner(owner);
+    return stripTemplateBindings(structuredClone(ownerEff.layers || own || []));
+  }
+
   function handlePointerDown(e: React.PointerEvent) {
-    if (reading) return;
+    if (readonly || reading) return;
+    didMutateRef.current = false;
     const pt = normPt(e);
     downPt.current = pt;
     const px = pt[0] * page.w;
@@ -220,7 +280,6 @@ export function SpreadLeaf({
       );
       if (imgOp && hit(imgOp, px, py)) {
         e.currentTarget.setPointerCapture(e.pointerId);
-        snapshotUndo();
         dragRef.current = {
           kind: "crop",
           op: imgOp,
@@ -239,26 +298,27 @@ export function SpreadLeaf({
           o.note &&
           o.type === "box" &&
           o.w > 2 &&
+          !o.destinationPart &&
           hit(o, px, py) &&
           (!page.focus || o.owner === page.focus),
       );
     if (noteBox) {
       e.currentTarget.setPointerCapture(e.pointerId);
-      snapshotUndo();
       dragRef.current = { kind: "note", box: noteBox, startPt: pt };
       return;
     }
 
-    // Drag a container layer directly on the spread.
+    // Drag a container layer directly on the spread (including template-inherited layers).
     const layerOp = [...page.ops]
       .reverse()
       .find((o: any) => o.layer && hit(o, px, py) && (!page.focus || o.owner === page.focus));
     if (layerOp) {
       const owner = layerOp.owner || docId;
-      const found = findLayer(draft.design?.[owner]?.layers, layerOp.layer);
+      const found =
+        findLayer(draft.design?.[owner]?.layers, layerOp.layer) ||
+        findLayer(effectiveForOwner(owner).layers, layerOp.layer);
       if (found) {
         e.currentTarget.setPointerCapture(e.pointerId);
-        snapshotUndo();
         dragRef.current = {
           kind: "layerMove",
           layerId: found.id,
@@ -272,6 +332,7 @@ export function SpreadLeaf({
   }
 
   function handlePointerMove(e: React.PointerEvent) {
+    if (readonly) return;
     const d = dragRef.current;
     if (!d) return;
     const pt = normPt(e);
@@ -288,10 +349,13 @@ export function SpreadLeaf({
     }
 
     if (d.kind === "layerRotate") {
+      ensureDragUndo();
       const px = pt[0] * page.w;
       const py = pt[1] * page.h;
-      const angle = Math.round((Math.atan2(py - d.cy, px - d.cx) * 180) / Math.PI + 90);
-      const layers = draft.design?.[d.owner]?.layers || [];
+      const angle = Math.round(
+        (Math.atan2(py - d.cy, px - d.cx) * 180) / Math.PI + 90 - d.parentAngle,
+      );
+      const layers = layersForWrite(d.owner, d.layerId);
       patchDoc(
         d.owner,
         { layers: updateLayer(layers, d.layerId, { angle }) },
@@ -304,6 +368,8 @@ export function SpreadLeaf({
     const dxPt = (pt[0] - d.startPt[0]) * page.w;
     const dyPt = (pt[1] - d.startPt[1]) * page.h;
     if (Math.hypot(dxPt, dyPt) < 2) return;
+
+    ensureDragUndo();
 
     if (d.kind === "crop") {
       const zoom = d.startGrade.zoom || 1;
@@ -321,29 +387,41 @@ export function SpreadLeaf({
     }
 
     if (d.kind === "note") {
+      const px = pt[0] * page.w;
+      const py = pt[1] * page.h;
       const bx = Math.round(Math.max(0, Math.min(page.w - d.box.w, d.box.x + dxPt)));
       const by = Math.round(Math.max(0, Math.min(page.h - d.box.h, d.box.y + dyPt)));
       const owner = d.box.owner || docId;
-      // Snap to overlay when dropped over an image frame, margin when near outer edge, else free.
+      // Snap to overlay when pointer is over an image frame, margin when pointer is near outer edge, else free.
       const overImage = page.ops.some(
         (o: any) =>
           o.type === "image" &&
           o.slot !== "background" &&
-          bx + d.box.w * 0.5 >= o.x &&
-          bx + d.box.w * 0.5 <= o.x + o.w &&
-          by + d.box.h * 0.5 >= o.y &&
-          by + d.box.h * 0.5 <= o.y + o.h,
+          px >= o.x &&
+          px <= o.x + o.w &&
+          py >= o.y &&
+          py <= o.y + o.h,
       );
       const verso = (page.folio || 1) % 2 === 0;
       const nearOuterMargin = verso
-        ? bx < effective.margin + 32
-        : bx + d.box.w > page.w - effective.margin - 32;
+        ? px < effective.margin + 36
+        : px > page.w - effective.margin - 36;
       if (overImage && !e.shiftKey) {
         setNoteDropZone("overlay");
-        patchDoc(owner, { notes: { [d.box.note]: { mode: "overlay" } } }, "Place note as overlay", false);
+        patchDoc(
+          owner,
+          { notes: { [d.box.note]: { mode: "overlay", width: null, x: null, y: null } } },
+          "Place note as overlay",
+          false,
+        );
       } else if (nearOuterMargin && !e.shiftKey) {
         setNoteDropZone("margin");
-        patchDoc(owner, { notes: { [d.box.note]: { mode: "margin" } } }, "Place note in margin", false);
+        patchDoc(
+          owner,
+          { notes: { [d.box.note]: { mode: "margin", width: null, x: null, y: null } } },
+          "Place note in margin",
+          false,
+        );
       } else {
         setNoteDropZone("free");
         patchDoc(
@@ -390,7 +468,7 @@ export function SpreadLeaf({
     }
 
     if (d.kind === "layerMove") {
-      const layers = draft.design?.[d.owner]?.layers || [];
+      const layers = layersForWrite(d.owner, d.layerId);
       patchDoc(
         d.owner,
         { layers: updateLayer(layers, d.layerId, { x: Math.round(d.ox + dxPt), y: Math.round(d.oy + dyPt) }) },
@@ -401,7 +479,7 @@ export function SpreadLeaf({
     }
 
     if (d.kind === "layerResize") {
-      const layers = draft.design?.[d.owner]?.layers || [];
+      const layers = layersForWrite(d.owner, d.layerId);
       patchDoc(
         d.owner,
         {
@@ -417,11 +495,13 @@ export function SpreadLeaf({
   }
 
   function handlePointerUp(e: React.PointerEvent) {
-    if (reading) return;
+    if (readonly || reading) return;
     setNoteDropZone("");
     const pt = normPt(e);
     const d = dragRef.current;
+    const didMutate = didMutateRef.current;
     dragRef.current = null;
+    didMutateRef.current = false;
 
     if (d?.kind === "pin") {
       const [sx, sy] = d.startPt;
@@ -440,7 +520,17 @@ export function SpreadLeaf({
     }
 
     const moved = Math.hypot((pt[0] - downPt.current[0]) * page.w, (pt[1] - downPt.current[1]) * page.h);
-    if (d && moved >= 2) return;
+    if (
+      d &&
+      (didMutate ||
+        moved >= 2 ||
+        d.kind === "frameResize" ||
+        d.kind === "noteResize" ||
+        d.kind === "layerResize" ||
+        d.kind === "layerRotate")
+    ) {
+      return;
+    }
 
     const x = downPt.current[0] * page.w;
     const y = downPt.current[1] * page.h;
@@ -448,8 +538,8 @@ export function SpreadLeaf({
       .reverse()
       .find(
         (o: any) =>
-          (o.part || o.asset || o.note || o.layer || o.destination) &&
-          hit(o, x, y) &&
+          (o.part || o.asset || o.note || o.layer || o.destination || o.destinationPart) &&
+          hitOpAt(o, x, y) &&
           (!page.focus || !o.owner || o.owner === page.focus),
       );
 
@@ -460,10 +550,40 @@ export function SpreadLeaf({
       return;
     }
 
-    if (typeof hitOp.destination === "number" && hitOp.destination > 0 && !hitOp.owner) {
-      useStudio.setState({ context: true });
+    if (typeof hitOp.destination === "number" && hitOp.destination > 0) {
+      useStudio.setState({ context: true, sandbox: false });
       setPageIdx(Math.max(0, hitOp.destination - 1));
       setToast(`Jumped to page ${hitOp.destination}`);
+      return;
+    }
+
+    if (hitOp.destination && typeof hitOp.destination === "object") {
+      const dest = hitOp.destination as {
+        volume?: number;
+        folio?: number;
+        id?: string;
+        part?: string;
+      };
+      if (typeof dest.volume === "number" && dest.volume >= 0) {
+        setVol(dest.volume);
+      }
+      if (dest.id && book?.docs?.[dest.id]) {
+        openDoc(dest.id);
+      }
+      if (typeof dest.folio === "number" && dest.folio > 0) {
+        useStudio.setState({ context: true, sandbox: false });
+        setPageIdx(Math.max(0, dest.folio - 1));
+      }
+      if (dest.id && dest.part) {
+        setTarget({ owner: dest.id, part: dest.part, page: 0 });
+      }
+      if (typeof dest.volume === "number" && typeof dest.folio === "number" && dest.folio > 0) {
+        setToast(`Jumped to Vol. ${dest.volume + 1}, p. ${dest.folio}`);
+      } else if (typeof dest.folio === "number" && dest.folio > 0) {
+        setToast(`Jumped to page ${dest.folio}`);
+      } else if (dest.id) {
+        setToast(`Opened ${book?.docs?.[dest.id]?.title || dest.id}`);
+      }
       return;
     }
 
@@ -487,16 +607,16 @@ export function SpreadLeaf({
       setRail("Design");
     } else if (hitOp.asset) {
       setRail("Art");
-    } else if (hitOp.note || hitOp.part) {
+    } else if (hitOp.note || hitOp.part || hitOp.destinationPart) {
       setRail("Design");
     }
   }
 
   function handleDoubleClick(e: React.MouseEvent) {
-    if (reading) return;
-    const r = e.currentTarget.getBoundingClientRect();
-    const px = ((e.clientX - r.left) / r.width) * page.w;
-    const py = ((e.clientY - r.top) / r.height) * page.h;
+    if (readonly || reading) return;
+    const pt = normPt(e);
+    const px = pt[0] * page.w;
+    const py = pt[1] * page.h;
     const imgOp = [...page.ops]
       .reverse()
       .find((o: any) => o.type === "image" && o.slot !== "background" && hit(o, px, py));
@@ -514,12 +634,23 @@ export function SpreadLeaf({
   }
 
   function handleWheel(e: React.WheelEvent) {
-    if (!cropMode || !target?.slot) return;
+    if (readonly || !cropMode || !target?.slot) return;
     e.preventDefault();
-    const imgOp = page.ops.find((o: any) => o.type === "image" && o.slot === target.slot);
+    const imgOp = page.ops.find(
+      (o: any) =>
+        o.type === "image" &&
+        o.slot === target.slot &&
+        (!target.owner || o.owner === target.owner),
+    );
     if (!imgOp) return;
     const cur = imgOp.grade?.zoom || 1;
     const next = Number(Math.max(1, Math.min(6, cur - e.deltaY * 0.002)).toFixed(2));
+    if (next === cur) return;
+    const now = Date.now();
+    if (now - lastWheelUndoRef.current > 600) {
+      snapshotUndo();
+    }
+    lastWheelUndoRef.current = now;
     const asset = imgOp.candidate || imgOp.asset;
     patchDoc(
       imgOp.owner || docId,
@@ -530,28 +661,94 @@ export function SpreadLeaf({
   }
 
   const selectedImg =
-    !reading && target?.slot
+    !readonly && !reading && target?.slot
       ? page.ops.find(
           (o: any) => o.type === "image" && o.slot === target.slot && o.owner === target.owner,
         )
       : null;
 
   const selectedNote =
-    !reading && target?.note
+    !readonly && !reading && target?.note
       ? page.ops.find(
-          (o: any) => o.note === target.note && o.type === "box" && o.w > 2 && o.owner === target.owner,
+          (o: any) =>
+            o.note === target.note &&
+            o.type === "box" &&
+            o.w > 2 &&
+            !o.destinationPart &&
+            o.owner === target.owner,
         )
       : null;
 
   const selectedLayerOp =
-    !reading && target?.layer
-      ? page.ops.find((o: any) => o.layer === target.layer && o.owner === target.owner)
+    !readonly && !reading && target?.layer
+      ? page.ops.find(
+          (o: any) => o.layer === target.layer && o.owner === target.owner && !o.note,
+        ) ||
+        page.ops.find((o: any) => o.layer === target.layer && o.owner === target.owner)
       : null;
 
   const selectedTextOps =
-    !reading && target?.part && !target.note && !target.slot
+    !readonly && !reading && target?.part && !target.note && !target.slot
       ? page.ops.filter(
           (o: any) => o.type === "text" && o.part === target.part && o.owner === target.owner,
+        )
+      : [];
+
+  // Bidirectional Note <-> Anchor Passage Highlight
+  const anchorPartId =
+    !readonly && !reading && target?.note && target?.owner
+      ? (() => {
+          const override = draft?.design?.[target.owner]?.notes?.[target.note]?.anchorPart;
+          if (override) return override;
+          const doc = book?.docs?.[target.owner];
+          const srcNote = doc?.notes?.find((n: any) => n.id === target.note);
+          if (srcNote?.part_id || srcNote?.part) return srcNote.part_id || srcNote.part;
+          if (doc && srcNote) {
+            const bound = bindDocument(doc, draft)?.notes?.find((n: any) => n.id === target.note);
+            return bound?.part_id;
+          }
+          return undefined;
+        })()
+      : undefined;
+
+  const anchorHighlightOps = anchorPartId
+    ? page.ops.filter(
+        (o: any) =>
+          o.type === "text" &&
+          !o.note &&
+          (o.part === anchorPartId || o.part_id === anchorPartId) &&
+          o.owner === target.owner,
+      )
+    : [];
+
+  const anchoredNoteIds =
+    !readonly && !reading && target?.part && !target.note && !target.slot && target?.owner
+      ? (() => {
+          const doc = book?.docs?.[target.owner];
+          if (!doc?.notes?.length) return new Set<string>();
+          const boundNotes = bindDocument(doc, draft)?.notes || doc.notes;
+          const ids = new Set<string>();
+          for (const n of boundNotes) {
+            const boundPart =
+              draft?.design?.[target.owner]?.notes?.[n.id]?.anchorPart ||
+              n.part_id ||
+              n.part;
+            if (boundPart === target.part) ids.add(n.id);
+          }
+          return ids;
+        })()
+      : new Set<string>();
+
+  const anchorHighlightNotes =
+    anchoredNoteIds.size > 0
+      ? page.ops.filter(
+          (o: any) =>
+            o.note &&
+            o.type === "box" &&
+            o.w > 2 &&
+            !o.destinationPart &&
+            o.owner === target.owner &&
+            anchoredNoteIds.has(o.note),
         )
       : [];
 
@@ -573,6 +770,7 @@ export function SpreadLeaf({
           region: pinDraft.region,
           ...(pinDraft.part ? { part: pinDraft.part } : {}),
           ...(pinDraft.quote ? { quote: pinDraft.quote } : {}),
+          ...(branch ? { alternative: branch } : {}),
         },
       });
       const fresh = await send("state", branch ? { alternative: branch } : {});
@@ -612,23 +810,31 @@ export function SpreadLeaf({
 
   return (
     <div
-      className={`leaf ${cropMode ? "crop-active" : ""}`}
+      ref={leafRef}
+      className={`leaf ${!readonly && cropMode ? "crop-active" : ""}`}
       style={{
-        filter: proofMode === "Grayscale" ? "grayscale(1)" : undefined,
+        filter: !readonly && proofMode === "Grayscale" ? "grayscale(1)" : undefined,
         aspectRatio: `${page.w}/${page.h}`,
       }}
-      onPointerDown={handlePointerDown}
-      onPointerMove={handlePointerMove}
-      onPointerUp={handlePointerUp}
-      onPointerCancel={() => {
-        dragRef.current = null;
-        setLivePin(null);
-      }}
-      onDoubleClick={handleDoubleClick}
-      onWheel={handleWheel}
+      onPointerDown={readonly ? undefined : handlePointerDown}
+      onPointerMove={readonly ? undefined : handlePointerMove}
+      onPointerUp={readonly ? undefined : handlePointerUp}
+      onPointerCancel={
+        readonly
+          ? undefined
+          : () => {
+              dragRef.current = null;
+              didMutateRef.current = false;
+              setLivePin(null);
+            }
+      }
+      onDoubleClick={readonly ? undefined : handleDoubleClick}
+      onWheel={readonly ? undefined : handleWheel}
     >
       <canvas ref={canvasRef} />
 
+      {!readonly && (
+        <>
       {/* Guides overlay: margins, columns, baseline grid */}
       {proofMode === "Guides" && (
         <svg className="guides-svg" viewBox={`0 0 ${page.w} ${page.h}`} preserveAspectRatio="none">
@@ -747,12 +953,14 @@ export function SpreadLeaf({
               title="Drag to resize frame height"
               onPointerDown={(e) => {
                 e.stopPropagation();
-                (e.currentTarget.parentElement!.parentElement as HTMLElement).setPointerCapture(e.pointerId);
-                snapshotUndo();
+                leafRef.current?.setPointerCapture(e.pointerId);
+                didMutateRef.current = false;
+                const startPt = normPt(e);
+                downPt.current = startPt;
                 dragRef.current = {
                   kind: "frameResize",
                   op: selectedImg,
-                  startPt: normPt(e),
+                  startPt,
                   startH: selectedImg.h,
                   startW: selectedImg.w,
                 };
@@ -778,9 +986,17 @@ export function SpreadLeaf({
               <button
                 key={mode}
                 className={(draft.design?.[selectedNote.owner]?.notes?.[selectedNote.note]?.mode || "") === mode ? "active" : ""}
-                onClick={() =>
-                  patchDoc(selectedNote.owner, { notes: { [selectedNote.note]: { mode } } }, `Note ${mode}`)
-                }
+                onClick={() => {
+                  const clearGeom =
+                    mode === "margin" || mode === "overlay" || mode === "inline"
+                      ? { width: null, x: null, y: null }
+                      : {};
+                  patchDoc(
+                    selectedNote.owner,
+                    { notes: { [selectedNote.note]: { mode, ...clearGeom } } },
+                    `Note ${mode}`,
+                  );
+                }}
               >
                 {mode}
               </button>
@@ -801,9 +1017,11 @@ export function SpreadLeaf({
             title="Drag to resize note width"
             onPointerDown={(e) => {
               e.stopPropagation();
-              (e.currentTarget.parentElement!.parentElement as HTMLElement).setPointerCapture(e.pointerId);
-              snapshotUndo();
-              dragRef.current = { kind: "noteResize", box: selectedNote, startPt: normPt(e) };
+              leafRef.current?.setPointerCapture(e.pointerId);
+              didMutateRef.current = false;
+              const startPt = normPt(e);
+              downPt.current = startPt;
+              dragRef.current = { kind: "noteResize", box: selectedNote, startPt };
             }}
           />
         </div>
@@ -811,20 +1029,107 @@ export function SpreadLeaf({
 
       {/* Selected container layer handles (move, resize, rotate) */}
       {selectedLayerOp && (() => {
-        const layerAngle =
-          (selectedLayerOp.transforms || []).reduce(
-            (sum: number, tr: any) => sum + (tr.angle || 0),
-            0,
-          );
+        const transforms: any[] = selectedLayerOp.transforms || [];
+        const ownTransform = transforms.length ? transforms[transforms.length - 1] : null;
+        const parentTransforms = transforms.length > 1 ? transforms.slice(0, -1) : [];
+        const layerTextOps =
+          selectedLayerOp.type === "text" &&
+          (ownTransform?.w == null || ownTransform?.h == null)
+            ? page.ops.filter(
+                (o: any) =>
+                  o.layer === selectedLayerOp.layer &&
+                  o.owner === selectedLayerOp.owner &&
+                  o.type === "text" &&
+                  !o.note,
+              )
+            : [];
+        const lx = ownTransform?.x ?? selectedLayerOp.x ?? 0;
+        const ly =
+          ownTransform?.y ??
+          (selectedLayerOp.type === "text"
+            ? (selectedLayerOp.y ?? 0) - (selectedLayerOp.size || 0)
+            : (selectedLayerOp.y ?? 0));
+        const lw =
+          ownTransform?.w ??
+          (layerTextOps.length
+            ? Math.max(...layerTextOps.map((o: any) => o.w || 0), 0) || 80
+            : (selectedLayerOp.w ?? 80));
+        const lh =
+          ownTransform?.h ??
+          selectedLayerOp.h ??
+          (layerTextOps.length
+            ? Math.max(
+                (selectedLayerOp.size || 12) * 1.25,
+                Math.max(
+                  ...layerTextOps.map((o: any) => (o.y ?? ly) + (o.size || 12) * 0.25),
+                ) - ly,
+              )
+            : selectedLayerOp.type === "text" && selectedLayerOp.size
+              ? selectedLayerOp.size * 1.25
+              : 30);
+        const boxW = Math.max(24, lw);
+        const boxH = Math.max(20, lh);
+
+        // Compose exact linear 2x2 matrix A = A_0 * ... * A_{n-1} matching geometry.ts surface()
+        // and map container origin (lx, ly) through ancestor/own transforms without double-translating.
+        let a = 1;
+        let b = 0;
+        let c = 0;
+        let d = 1;
+        for (const tr of transforms) {
+          const rad = ((tr.angle || 0) * Math.PI) / 180;
+          const cos = Math.cos(rad);
+          const sin = Math.sin(rad);
+          const sx = tr.scale ?? 1;
+          const qa = cos * sx;
+          const qb = sin * sx;
+          const qc = -sin;
+          const qd = cos;
+          const na = a * qa + c * qb;
+          const nb = b * qa + d * qb;
+          const nc = a * qc + c * qd;
+          const nd = b * qc + d * qd;
+          a = na;
+          b = nb;
+          c = nc;
+          d = nd;
+        }
+        let ox = lx;
+        let oy = ly;
+        for (let i = transforms.length - 1; i >= 0; i--) {
+          const tr = transforms[i];
+          const rad = ((tr.angle || 0) * Math.PI) / 180;
+          const cos = Math.cos(rad);
+          const sin = Math.sin(rad);
+          const sx = tr.scale ?? 1;
+          const dx = (ox - tr.x) * sx;
+          const dy = oy - tr.y;
+          ox = tr.x + dx * cos - dy * sin;
+          oy = tr.y + dx * sin + dy * cos;
+        }
+        const isIdentity =
+          Math.abs(a - 1) < 1e-6 &&
+          Math.abs(b) < 1e-6 &&
+          Math.abs(c) < 1e-6 &&
+          Math.abs(d - 1) < 1e-6;
+        const cssTransform = isIdentity
+          ? undefined
+          : `matrix(${a.toFixed(6)}, ${b.toFixed(6)}, ${c.toFixed(6)}, ${d.toFixed(6)}, 0, 0)`;
+        const cx = ox + a * (boxW / 2) + c * (boxH / 2);
+        const cy = oy + b * (boxW / 2) + d * (boxH / 2);
+        const parentAngle = parentTransforms.reduce(
+          (sum: number, tr: any) => sum + (tr.angle || 0),
+          0,
+        );
         return (
           <div
             className="obj-box layer-box"
             style={{
-              left: `${(100 * selectedLayerOp.x) / page.w}%`,
-              top: `${(100 * selectedLayerOp.y) / page.h}%`,
-              width: `${(100 * Math.max(24, selectedLayerOp.w || 80)) / page.w}%`,
-              height: `${(100 * Math.max(20, selectedLayerOp.h || 30)) / page.h}%`,
-              transform: layerAngle ? `rotate(${layerAngle}deg)` : undefined,
+              left: `${(100 * ox) / page.w}%`,
+              top: `${(100 * oy) / page.h}%`,
+              width: `${(100 * boxW) / page.w}%`,
+              height: `${(100 * boxH) / page.h}%`,
+              transform: cssTransform,
               transformOrigin: "0 0",
             }}
           >
@@ -833,14 +1138,16 @@ export function SpreadLeaf({
               title="Drag to rotate container"
               onPointerDown={(e) => {
                 e.stopPropagation();
-                (e.currentTarget.parentElement!.parentElement as HTMLElement).setPointerCapture(e.pointerId);
-                snapshotUndo();
+                leafRef.current?.setPointerCapture(e.pointerId);
+                didMutateRef.current = false;
+                downPt.current = normPt(e);
                 dragRef.current = {
                   kind: "layerRotate",
                   layerId: selectedLayerOp.layer,
                   owner: selectedLayerOp.owner || docId,
-                  cx: selectedLayerOp.x + (selectedLayerOp.w || 60) / 2,
-                  cy: selectedLayerOp.y + (selectedLayerOp.h || 30) / 2,
+                  cx,
+                  cy,
+                  parentAngle,
                 };
               }}
             />
@@ -849,22 +1156,63 @@ export function SpreadLeaf({
               title="Drag to resize container"
               onPointerDown={(e) => {
                 e.stopPropagation();
-                (e.currentTarget.parentElement!.parentElement as HTMLElement).setPointerCapture(e.pointerId);
-                snapshotUndo();
-                const found = findLayer(draft.design?.[selectedLayerOp.owner || docId]?.layers, selectedLayerOp.layer);
+                leafRef.current?.setPointerCapture(e.pointerId);
+                didMutateRef.current = false;
+                const startPt = normPt(e);
+                downPt.current = startPt;
+                const owner = selectedLayerOp.owner || docId;
+                const found =
+                  findLayer(draft.design?.[owner]?.layers, selectedLayerOp.layer) ||
+                  findLayer(effectiveForOwner(owner).layers, selectedLayerOp.layer);
                 dragRef.current = {
                   kind: "layerResize",
                   layerId: selectedLayerOp.layer,
-                  owner: selectedLayerOp.owner || docId,
-                  startPt: normPt(e),
-                  ow: found?.w || selectedLayerOp.w || 120,
-                  oh: found?.h || selectedLayerOp.h || 40,
+                  owner,
+                  startPt,
+                  ow: found?.w || lw,
+                  oh: found?.h || lh,
                 };
               }}
             />
           </div>
         );
       })()}
+
+      {/* Bidirectional Note <-> Anchor Passage Highlight */}
+      {anchorHighlightOps.map((o: any, i: number) => (
+        <span
+          key={`ah-t-${i}`}
+          className="anchor-hi"
+          style={{
+            position: "absolute",
+            pointerEvents: "none",
+            left: `${(100 * o.x) / page.w}%`,
+            top: `${(100 * (o.y - (o.size || 0))) / page.h}%`,
+            width: `${(100 * o.w) / page.w}%`,
+            height: `${(100 * ((o.size || 10) * 1.25)) / page.h}%`,
+            background: "rgba(17, 108, 112, 0.14)",
+            outline: "1px dashed rgba(17, 108, 112, 0.65)",
+            zIndex: 3,
+          }}
+        />
+      ))}
+      {anchorHighlightNotes.map((o: any, i: number) => (
+        <span
+          key={`ah-n-${i}`}
+          className="anchor-hi"
+          style={{
+            position: "absolute",
+            pointerEvents: "none",
+            left: `${(100 * o.x) / page.w}%`,
+            top: `${(100 * o.y) / page.h}%`,
+            width: `${(100 * o.w) / page.w}%`,
+            height: `${(100 * o.h) / page.h}%`,
+            background: "rgba(153, 72, 47, 0.10)",
+            outline: "1.5px dashed rgba(153, 72, 47, 0.72)",
+            zIndex: 3,
+          }}
+        />
+      ))}
 
       {/* Selected text highlight + floating contextual toolbar */}
       {selectedTextOps.map((o: any, i: number) => (
@@ -966,7 +1314,7 @@ export function SpreadLeaf({
                 Math.min(20, (100 * firstTextOp.size * 2) / page.h),
               ];
               setPinDraft({
-                page: target.page,
+                page: page.owners?.[target.owner] ?? page.index ?? target.page ?? 0,
                 region,
                 owner: target.owner,
                 part: target.part,
@@ -1136,6 +1484,8 @@ export function SpreadLeaf({
             </button>
           </div>
         </div>
+      )}
+        </>
       )}
     </div>
   );

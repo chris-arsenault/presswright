@@ -62,11 +62,25 @@ export function api(op: string, args: Record<string, any> = {}): Promise<any> {
     : send(op, args);
 }
 
+function normalizeAssetMime(variant: "art" | "proxy" | "font", name: string, file: File): string {
+  const lowerName = (name || file.name || "").toLowerCase();
+  if (variant === "font") {
+    return lowerName.endsWith(".otf") ? "font/otf" : "font/ttf";
+  }
+  const rawType = (file.type || "").split(";")[0].trim().toLowerCase();
+  if (rawType === "image/jpeg" || rawType === "image/jpg") return "image/jpeg";
+  if (rawType === "image/png") return "image/png";
+  if (rawType === "image/webp") return "image/webp";
+  if (lowerName.endsWith(".jpg") || lowerName.endsWith(".jpeg")) return "image/jpeg";
+  if (lowerName.endsWith(".webp")) return "image/webp";
+  return "image/png";
+}
+
 export async function uploadAsset(variant: "art" | "proxy" | "font", name: string, file: File) {
   const path = mediaUrl(name, variant);
   const res = await upload(path, {
     method: "PUT",
-    headers: { "content-type": file.type || (variant === "font" ? "font/ttf" : "image/png") },
+    headers: { "content-type": normalizeAssetMime(variant, name, file) },
     body: file,
   });
   if (!res.ok && res.status !== 409) throw Error(`Upload failed (${res.status})`);
@@ -90,9 +104,39 @@ export async function downloadFile(href: string) {
 const proxies = new Map<string, Blob>();
 let heldBytes = 0;
 
+// Bounded natural-dimension cache for full-resolution art inspection.
+const artDimensions = new Map<string, { width: number; height: number }>();
+const MAX_DIMENSION_ENTRIES = 512;
+
 export function clearProxyCache() {
   proxies.clear();
   heldBytes = 0;
+  artDimensions.clear();
+}
+
+export async function loadArtDimensions(
+  asset: string,
+  signal?: AbortSignal,
+): Promise<{ width: number; height: number }> {
+  const cached = artDimensions.get(asset);
+  if (cached) return cached;
+  const res = await request(mediaUrl(asset, "art"), { signal });
+  if (!res.ok) throw Error("Missing artwork");
+  const blob = await res.blob();
+  signal?.throwIfAborted();
+  const bmp = await createImageBitmap(blob);
+  try {
+    const dims = { width: bmp.width, height: bmp.height };
+    artDimensions.set(asset, dims);
+    while (artDimensions.size > MAX_DIMENSION_ENTRIES) {
+      const oldest = artDimensions.keys().next().value;
+      if (oldest === undefined) break;
+      artDimensions.delete(oldest);
+    }
+    return dims;
+  } finally {
+    bmp.close();
+  }
 }
 
 export async function loadBitmap(asset: string, signal?: AbortSignal): Promise<ImageBitmap> {

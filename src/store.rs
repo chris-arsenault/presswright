@@ -20,6 +20,7 @@ use std::env;
 const RDS_CA_BUNDLE: &[u8] = include_bytes!("../certs/rds-global-bundle.pem");
 pub const MAX_CHECKPOINTS: i64 = 20;
 const MAX_PROOFS: i64 = 24;
+const MAX_JOBS: i64 = 32;
 const MAX_RECEIPTS: i64 = 64;
 
 pub fn err(e: impl std::fmt::Display) -> String {
@@ -259,6 +260,18 @@ fn pinned_proofs(s: &V) -> Vec<String> {
     keep.into_iter().collect()
 }
 
+fn pinned_jobs(s: &V) -> Vec<String> {
+    let mut keep = HashSet::new();
+    for (_, rel) in s["releases"].as_object().into_iter().flatten() {
+        for out in rel["outputs"].as_array().into_iter().flatten() {
+            if let Some(job_id) = out["job"].as_str() {
+                keep.insert(job_id.to_owned());
+            }
+        }
+    }
+    keep.into_iter().collect()
+}
+
 pub async fn save(
     pool: &PgPool,
     uid: &str,
@@ -267,7 +280,7 @@ pub async fn save(
     previous: u64,
     source_changed: bool,
     receipt: Option<(&str, &str, &str, &V)>,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     let mut tx = pool.begin().await.map_err(err)?;
     let rev = previous as i64;
     let next_rev = rev + 1;
@@ -344,9 +357,28 @@ pub async fn save(
         }
     }
 
-    // Prune unpinned transient proofs first so old render_spread calls do not pin pw_revisions forever.
-    let release_proofs = pinned_proofs(&persisted);
+    // Prune old completed/failed jobs beyond the bounded window before proofs and revisions
+    // so ancient finished jobs do not pin pw_proofs and pw_revisions forever.
+    let release_jobs = pinned_jobs(&persisted);
     query(
+        "DELETE FROM pw_jobs j \
+         WHERE j.publication = $1 \
+           AND j.status IN ('complete', 'failed') \
+           AND NOT (j.id = ANY($2)) \
+           AND j.id NOT IN ( \
+             SELECT id FROM pw_jobs WHERE publication = $1 ORDER BY created_at DESC LIMIT $3 \
+           )",
+    )
+    .bind(uid)
+    .bind(&release_jobs)
+    .bind(MAX_JOBS)
+    .execute(&mut *tx)
+    .await
+    .map_err(err)?;
+
+    // Prune unpinned transient proofs next so old render_spread calls do not pin pw_revisions forever.
+    let release_proofs = pinned_proofs(&persisted);
+    let deleted_keys: Vec<Option<String>> = query_scalar(
         "DELETE FROM pw_proofs p \
          WHERE p.publication = $1 \
            AND NOT (p.filename = ANY($2)) \
@@ -368,14 +400,37 @@ pub async fn save(
                    WHERE r->>'proof' = '/proofs/' || p.filename \
                  ) \
                ) \
-           )",
+           ) \
+         RETURNING object_key",
     )
     .bind(uid)
     .bind(&release_proofs)
     .bind(MAX_PROOFS)
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
     .await
     .map_err(err)?;
+    let candidate_keys: Vec<String> = deleted_keys
+        .into_iter()
+        .flatten()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let pruned_keys: Vec<String> = if candidate_keys.is_empty() {
+        vec![]
+    } else {
+        query_scalar(
+            "SELECT k FROM unnest($1::text[]) AS k \
+             WHERE NOT EXISTS ( \
+               SELECT 1 FROM pw_proofs p \
+               WHERE p.publication = $2 AND p.object_key = k \
+             )",
+        )
+        .bind(&candidate_keys)
+        .bind(uid)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(err)?
+    };
 
     // Prune unreferenced old checkpoints beyond the bounded window so revisions never grow endlessly.
     let keep = protected_revisions(&persisted, next_rev);
@@ -402,7 +457,8 @@ pub async fn save(
         write_receipt_tx(&mut tx, uid, token, op, digest, res).await?;
     }
 
-    tx.commit().await.map_err(err)
+    tx.commit().await.map_err(err)?;
+    Ok(pruned_keys)
 }
 
 async fn write_receipt_tx(

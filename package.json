@@ -13,6 +13,7 @@
     "start": "cargo run",
     "test": "node --import tsx scripts/test.ts",
     "test:studio": "node --import tsx scripts/studio-test.ts",
+    "test:verify": "node --import tsx scripts/verify-spec.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

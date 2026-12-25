@@ -57,7 +57,7 @@ export function runLocalPreflight(
       out.push({
         id: r.id || "",
         severity: "error",
-        issues: [`Unresolved source reconciliation · ${r.message || r.key}`],
+        issues: [`Unresolved source reconciliation · ${r.reason || r.message || r.key}`],
       });
     }
   }

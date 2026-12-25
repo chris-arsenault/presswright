@@ -194,33 +194,232 @@ async function verifyParityAndScale() {
       "Worker read_layout ops must match browser volumeComposer exactly",
     );
 
-    // Native Lambda printer-ready PDF export (with gs deliberately unavailable!)
+    // Native Lambda printer-ready PDF/X-4, PDF/X-1a, finishing mask, and native inspect_output (with gs deliberately unavailable!)
     const imgCanvas = createCanvas(900, 600);
     const ictx = imgCanvas.getContext("2d");
-    ictx.fillStyle = "#2b5c6b";
-    ictx.fillRect(0, 0, 900, 600);
+    // Multi-hue quadrants so C, M, Y, and K separation plates and ink coverage are all non-zero and distinct
+    ictx.fillStyle = "#0099cc";
+    ictx.fillRect(0, 0, 450, 300);
+    ictx.fillStyle = "#cc2277";
+    ictx.fillRect(450, 0, 450, 300);
+    ictx.fillStyle = "#e6c200";
+    ictx.fillRect(0, 300, 450, 300);
+    ictx.fillStyle = "#1a1412";
+    ictx.fillRect(450, 300, 450, 300);
     fs.writeFileSync(path.join(tmp, "art", "sample.png"), imgCanvas.toBuffer("image/png"));
+
+    const printState = {
+      ...smallState,
+      settings: {
+        ...smallState.settings,
+        ppi: 72,
+        cropMarks: true,
+        inkLimit: 280,
+        covers: {
+          0: {
+            spine: 24,
+            flap: 36,
+            spot: "PANTONE 871 C",
+            coverAsset: "sample.png",
+            endAsset: "sample.png",
+          },
+        },
+      },
+    };
+    const isPngBuf = (b: Buffer) =>
+      b.length > 8 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47;
 
     const prevGs = process.env.PRESS_GS;
     process.env.PRESS_GS = "/nonexistent/gs-binary";
     try {
-      const pdfRes = await executeWorkerOp({
+      // 1a. Native PDF/X-4 without Ghostscript
+      const x4Res = await executeWorkerOp({
         root: tmp,
         op: "export_edition",
         args: { volume: 0, format: "x4" },
         book: smallBook,
-        state: { ...smallState, settings: { ...smallState.settings, ppi: 72, cropMarks: true } },
+        state: printState,
         resourceDir: process.cwd(),
         fetchAssets: async () => {},
       });
-      assert.ok(pdfRes.url.endsWith(".x4.pdf"), "Expected native x4 PDF output");
-      assert.ok(pdfRes.sha256 && pdfRes.sha256.length === 64, "Expected SHA-256 on native PDF");
+      assert.ok(x4Res.url.endsWith(".x4.pdf"), "Expected native x4 PDF output");
+      assert.ok(x4Res.sha256 && x4Res.sha256.length === 64, "Expected SHA-256 on native x4 PDF");
+      assert.ok(
+        x4Res.profileHash && x4Res.profileHash.length === 64,
+        "Expected non-empty profileHash on native x4 PDF",
+      );
+      assert.ok(x4Res.ink && x4Res.ink.max > 0 && x4Res.ink.peak > 0, "Expected non-zero native ink coverage on x4");
+      assert.equal(x4Res.ink.limit, 280);
+      const x4Text = fs.readFileSync(
+        path.join(tmp, x4Res.url.replace(/^\/proofs\//, "")),
+        "latin1",
+      );
+      assert.ok(x4Text.includes("/GTS_PDFXVersion"), "Native x4 PDF missing /GTS_PDFXVersion");
+      assert.ok(x4Text.includes("PDF/X-4"), "Native x4 PDF missing PDF/X-4 version string");
+      assert.ok(x4Text.includes("/Trapped /False"), "Native x4 PDF missing /Trapped /False");
+      assert.ok(x4Text.includes("/OutputIntents"), "Native x4 PDF missing /OutputIntents");
+
+      // 1b. Native PDF/X-1a without Ghostscript
+      const x1aRes = await executeWorkerOp({
+        root: tmp,
+        op: "export_edition",
+        args: { volume: 0, format: "x1a" },
+        book: smallBook,
+        state: printState,
+        resourceDir: process.cwd(),
+        fetchAssets: async () => {},
+      });
+      assert.ok(x1aRes.url.endsWith(".x1a.pdf"), "Expected native x1a PDF output");
+      assert.ok(x1aRes.sha256 && x1aRes.sha256.length === 64, "Expected SHA-256 on native x1a PDF");
+      assert.ok(
+        x1aRes.profileHash && x1aRes.profileHash.length === 64,
+        "Expected non-empty profileHash on native x1a PDF",
+      );
+      assert.notEqual(x1aRes.profileHash, x4Res.profileHash, "x1a and x4 profileHash must be distinct");
+      assert.ok(x1aRes.ink && x1aRes.ink.max > 0, "Expected non-zero native ink coverage on x1a");
+      const x1aText = fs.readFileSync(
+        path.join(tmp, x1aRes.url.replace(/^\/proofs\//, "")),
+        "latin1",
+      );
+      assert.ok(x1aText.includes("/GTS_PDFXVersion"), "Native x1a PDF missing /GTS_PDFXVersion");
+      assert.ok(x1aText.includes("PDF/X-1a:2001"), "Native x1a PDF missing PDF/X-1a:2001 conformance");
+      assert.ok(x1aText.includes("/Trapped /False"), "Native x1a PDF missing /Trapped /False");
+      assert.ok(x1aText.includes("/OutputIntents"), "Native x1a PDF missing /OutputIntents");
+
+      // 1c. Finishing mask requires spot ink name and emits Separation plate when configured
+      const maskRes = await executeWorkerOp({
+        root: tmp,
+        op: "export_edition",
+        args: { volume: 0, component: "mask", format: "pdf" },
+        book: smallBook,
+        state: printState,
+        resourceDir: process.cwd(),
+        fetchAssets: async () => {},
+      });
+      assert.ok(maskRes.url.endsWith(".pdf"), "Expected finishing mask PDF");
+      const maskText = fs.readFileSync(
+        path.join(tmp, maskRes.url.replace(/^\/proofs\//, "")),
+        "latin1",
+      );
+      assert.ok(maskText.includes("/Separation"), "Finishing mask PDF must declare /Separation colorspace");
+      const noSpotState = {
+        ...printState,
+        settings: { ...printState.settings, covers: { 0: { spine: 24, flap: 36 } } },
+      };
+      await assert.rejects(
+        () =>
+          executeWorkerOp({
+            root: tmp,
+            op: "export_edition",
+            args: { volume: 0, component: "mask", format: "pdf" },
+            book: smallBook,
+            state: noSpotState,
+            resourceDir: process.cwd(),
+            fetchAssets: async () => {},
+          }),
+        /spot ink name/i,
+        "Finishing mask without spot ink name must fail loudly",
+      );
+
+      // 2. Native inspect_output rasterizer across page 1, page 2, cover, mask, endpaper, and C/M/Y/K separations
+      const page1Out = await executeWorkerOp({
+        root: tmp,
+        op: "render_volume_page",
+        args: { volume: 0, volumePage: 0, action: "color" },
+        book: smallBook,
+        state: printState,
+        resourceDir: process.cwd(),
+        fetchAssets: async () => {},
+      });
+      const page2Out = await executeWorkerOp({
+        root: tmp,
+        op: "render_volume_page",
+        args: { volume: 0, volumePage: 1, action: "color" },
+        book: smallBook,
+        state: printState,
+        resourceDir: process.cwd(),
+        fetchAssets: async () => {},
+      });
+      assert.equal(page1Out.page, 1);
+      assert.equal(page2Out.page, 2);
+      assert.ok(isPngBuf(Buffer.from(page1Out.png, "base64")), "Native page 1 inspect output must be valid PNG");
+      assert.ok(isPngBuf(Buffer.from(page2Out.png, "base64")), "Native page 2 inspect output must be valid PNG");
+      assert.notEqual(page1Out.png, page2Out.png, "Physical page 1 and page 2 renders must be distinct");
+
+      for (const comp of ["cover", "mask", "endpaper"] as const) {
+        const compOut = await executeWorkerOp({
+          root: tmp,
+          op: "render_volume_page",
+          args: { volume: 0, volumePage: 0, component: comp, action: "color" },
+          book: smallBook,
+          state: printState,
+          resourceDir: process.cwd(),
+          fetchAssets: async () => {},
+        });
+        assert.equal(compOut.page, 1);
+        assert.ok(
+          isPngBuf(Buffer.from(compOut.png, "base64")),
+          `Native ${comp} inspect output must return valid PNG`,
+        );
+
+        const spreadComp = await executeWorkerOp({
+          root: tmp,
+          op: "render_spread",
+          args: { id: "chron-1", component: comp },
+          book: smallBook,
+          state: printState,
+          resourceDir: process.cwd(),
+          fetchAssets: async () => {},
+        });
+        assert.ok(
+          isPngBuf(Buffer.from(spreadComp.png, "base64")),
+          `render_spread(${comp}) must return valid non-empty PNG`,
+        );
+        assert.equal(
+          spreadComp.shown?.length,
+          1,
+          `render_spread(${comp}) must render the ${comp} sheet`,
+        );
+      }
+
+      // Separations on a page containing multi-hue artwork (find first page with sample.png)
+      const artPageIdx = browserPages.findIndex((pg) =>
+        pg.ops.some((o: any) => o.type === "image" && o.asset === "sample.png"),
+      );
+      assert.ok(artPageIdx >= 0, "Expected at least one page containing sample.png");
+      const sepOut = await executeWorkerOp({
+        root: tmp,
+        op: "render_volume_page",
+        args: { volume: 0, volumePage: artPageIdx, action: "separations" },
+        book: smallBook,
+        state: printState,
+        resourceDir: process.cwd(),
+        fetchAssets: async () => {},
+      });
+      assert.equal(sepOut.plates?.length, 4, "Separations must return 4 C/M/Y/K plates");
+      assert.equal(sepOut.images?.length, 4, "Separations must return 4 plate images");
+      const plateNames = sepOut.plates.map((pl: any) => pl.name);
+      for (const inkName of ["Cyan", "Magenta", "Yellow", "Black"]) {
+        assert.ok(
+          plateNames.some((n: string) => n.includes(inkName)),
+          `Missing ${inkName} separation plate`,
+        );
+      }
+      for (const pl of sepOut.plates) {
+        assert.ok(isPngBuf(Buffer.from(pl.png, "base64")), `Separation plate ${pl.name} must be valid PNG`);
+      }
+      assert.equal(
+        new Set(sepOut.plates.map((pl: any) => pl.png)).size,
+        4,
+        "All 4 C/M/Y/K separation plate images must be distinct",
+      );
+
       const assetInfo = await executeWorkerOp({
         root: tmp,
         op: "inspect_asset",
         args: { asset: "sample.png" },
         book: smallBook,
-        state: smallState,
+        state: printState,
         resourceDir: process.cwd(),
         fetchAssets: async () => {},
       });
@@ -231,7 +430,9 @@ async function verifyParityAndScale() {
       if (prevGs === undefined) delete process.env.PRESS_GS;
       else process.env.PRESS_GS = prevGs;
     }
-    console.log("Parity, native Lambda x4 PDF fallback, and inspect_asset checks passed");
+    console.log(
+      "Parity, native Lambda x4/x1a PDF/X + ink coverage, mask spot enforcement, native inspect_output (page 2+, cover/mask/endpaper/separations), and inspect_asset checks passed",
+    );
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -255,7 +456,11 @@ async function verifyLiveServerAndYarnomancy() {
     return json;
   };
 
-  // Verify live Yarnomancy connect -> fetch_art -> copy-fit push -> rebind -> split/merge repair -> bounded revisions/proofs
+  const studioInfo = await api("studio");
+  assert.ok(Array.isArray(studioInfo.publications), "Live /api/studio must return publications array");
+
+  // Verify live Yarnomancy connect -> fetch_art -> copy-fit push -> rebind -> merge-safe split/merge repair
+  // -> edit_alternative base/needsRebase -> bounded revisions/proofs -> native x4 PDF + inspect_output
   if (process.env.YARN_MOCK_PORT) {
     const created = await api("create_publication", { edition: "ed-live-1" }, "test-oauth-token");
     const pub = created.publication;
@@ -263,50 +468,146 @@ async function verifyLiveServerAndYarnomancy() {
     const fetched = await api("fetch_art", { publication: pub, asset: "sample.png" }, "test-oauth-token");
     assert.equal(fetched.added, 1);
 
+    // Set a part override on pt-1 before rebind so we can verify merge-safe migration in resolve_binding
+    const preOverride = await api("apply_change_set", {
+      publication: pub,
+      expected: 0,
+      changes: [{ id: "pl-1", patch: { parts: { "pt-1": { tracking: 0.4, hyphenate: true } } } }],
+      label: "Pre-rebind pt-1 override",
+    });
+    let rev = preOverride.revision;
+
     // Stage copy-fit & push to mock Yarnomancy
     const staged = await api("stage_copyfit", {
       publication: pub,
-      expected: 0,
+      expected: rev,
       id: "pl-1",
       part: "pt-1",
       body: "Revised opening passage pushed to Yarnomancy.",
     });
+    rev = staged.revision;
     const pushed = await api(
       "sync_manuscript",
       {
         publication: pub,
-        expected: 1,
+        expected: rev,
         action: "push",
         proposal: staged.proposal,
       },
       "test-oauth-token",
     );
-    assert.equal(pushed.revision, 2);
+    rev = pushed.revision;
 
     // Rebind to working edition with split lineage -> verify split/merge candidate repair
     const rebound = await api(
       "sync_manuscript",
       {
         publication: pub,
-        expected: 2,
+        expected: rev,
         action: "rebind",
         edition: "ed-live-2",
         preview: false,
       },
       "test-oauth-token",
     );
+    rev = rebound.revision;
     const splitFinding = (rebound.findings || []).find((f: any) => f.kind === "split_or_merge");
     assert.ok(splitFinding && splitFinding.candidates.includes("pt-1a"), "Expected split/merge candidates");
+
+    // Seed a sibling key on destination pt-1a before resolve_binding to confirm merge-safe migration
+    const siblingSet = await api("apply_change_set", {
+      publication: pub,
+      expected: rev,
+      changes: [{ id: "pl-1", patch: { parts: { "pt-1a": { indent: 18 } } } }],
+      label: "Seed sibling key on pt-1a",
+    });
+    rev = siblingSet.revision;
+
     const resolved = await api("resolve_binding", {
       publication: pub,
-      expected: rebound.revision,
+      expected: rev,
       binding: splitFinding.key,
       part: "pt-1a",
     });
     assert.equal(resolved.migrated.to, "pt-1a");
+    rev = resolved.revision;
+
+    // Confirm resolve_binding merged pt-1 overrides into pt-1a without clobbering sibling indent
+    const afterResolve = await api("read_edition", { publication: pub });
+    const pt1a = afterResolve.design?.["pl-1"]?.parts?.["pt-1a"];
+    assert.equal(pt1a?.indent, 18, "resolve_binding must preserve existing sibling keys on destination part");
+    assert.equal(pt1a?.tracking, 0.4, "resolve_binding must migrate source part tracking override");
+    assert.equal(pt1a?.hyphenate, true, "resolve_binding must migrate source part hyphenate override");
+    assert.equal(
+      afterResolve.design?.["pl-1"]?.parts?.["pt-1"],
+      undefined,
+      "resolve_binding must remove migrated source part key",
+    );
+
+    // Verify edit_alternative does NOT spuriously set needsRebase: true, whereas an active edit DOES
+    const createdAlt = await api("create_alternative", {
+      publication: pub,
+      expected: rev,
+      label: "Live Alt Check",
+    });
+    const altId = createdAlt.alternative;
+    assert.ok(altId, "Expected alternative ID from create_alternative");
+    rev = createdAlt.revision;
+    let listed = await api("list_alternatives", { publication: pub });
+    assert.equal(
+      listed.alternatives?.[altId]?.needsRebase,
+      false,
+      "Newly created alternative must have needsRebase === false",
+    );
+
+    const editedAlt = await api("edit_alternative", {
+      publication: pub,
+      expected: rev,
+      alternative: altId,
+      changes: [{ id: "pl-1", patch: { size: 12.2 } }],
+    });
+    rev = editedAlt.revision;
+    listed = await api("list_alternatives", { publication: pub });
+    assert.equal(
+      listed.alternatives?.[altId]?.needsRebase,
+      false,
+      "edit_alternative must NOT spuriously set needsRebase: true",
+    );
+
+    const activeEdit = await api("apply_change_set", {
+      publication: pub,
+      expected: rev,
+      changes: [{ id: "pl-1", patch: { size: 11.4 } }],
+      label: "Active design change",
+    });
+    rev = activeEdit.revision;
+    listed = await api("list_alternatives", { publication: pub });
+    assert.equal(
+      listed.alternatives?.[altId]?.needsRebase,
+      true,
+      "Active design edit must set needsRebase: true on open alternative",
+    );
+
+    const rebased = await api("rebase_alternative", {
+      publication: pub,
+      expected: rev,
+      alternative: altId,
+    });
+    rev = rebased.revision;
+    listed = await api("list_alternatives", { publication: pub });
+    assert.equal(
+      listed.alternatives?.[altId]?.needsRebase,
+      false,
+      "Rebased alternative must clear needsRebase",
+    );
+    const discarded = await api("discard_alternative", {
+      publication: pub,
+      expected: rev,
+      alternative: altId,
+    });
+    rev = discarded.revision;
 
     // Verify 28 commits + 28 render_spread proofs stay strictly bounded (pw_revisions + pw_proofs)
-    let rev = resolved.revision;
     for (let i = 0; i < 28; i++) {
       const r = await api("apply_change_set", {
         publication: pub,
@@ -354,7 +655,7 @@ async function verifyLiveServerAndYarnomancy() {
     assert.equal(withdrawn.withdrawn, prop.proposal);
     rev = withdrawn.revision;
 
-    // Verify native Lambda x4 PDF export & inspect_output without gs
+    // Verify native Lambda x4 PDF export & inspect_output (color + 4-plate separations) without gs
     const queued = await api("queue_export", {
       publication: pub,
       expected: rev,
@@ -377,7 +678,16 @@ async function verifyLiveServerAndYarnomancy() {
       action: "color",
     });
     assert.ok(inspected.png && inspected.files?.length === 1, "inspect_output must return inline PNG");
-    console.log("Live Yarnomancy sync, split/merge repair, MCP contracts, native x4 PDF, and bounded retention passed");
+    const inspectedSep = await api("inspect_output", {
+      publication: pub,
+      job: queued.job,
+      page: 0,
+      action: "separations",
+    });
+    assert.equal(inspectedSep.files?.length, 4, "inspect_output separations must return 4 C/M/Y/K plates");
+    console.log(
+      "Live Yarnomancy sync, merge-safe split/merge repair, edit_alternative needsRebase, MCP contracts, native x4 PDF + separations, and bounded retention passed",
+    );
   }
 }
 

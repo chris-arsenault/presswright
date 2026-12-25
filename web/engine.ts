@@ -70,6 +70,8 @@ export const defaults = {
   floatWidth: 0.46,
   ppi: 300,
 };
+const isInlineRole = (role?: string) =>
+  role === "inline" || role === "plate-inline";
 function cascade(d: any, s: any) {
   const v =
     d.printVolume ?? s.orders?.findIndex((l: string[]) => l.includes(d.id));
@@ -273,7 +275,12 @@ function paragraphBreaks(
         next[i] = j + 1;
       }
     }
-    if (!next[i]) next[i] = i + 1;
+    if (!next[i] || !Number.isFinite(cost[i])) {
+      let end = i;
+      while (end + 1 < words.length && joinPrev[end + 1]) end++;
+      next[i] = end + 1;
+      cost[i] = cost[end + 1] + 50;
+    }
   }
   return next;
 }
@@ -400,7 +407,7 @@ export function compose(d: any, s: any): Page[] {
   const pendingFacing: any[] = [];
   const isVerso = () => ((d.firstFolio || 1) + pages.length - 1) % 2 === 0;
   const pageLeftBase = () => (margin > 0 && isVerso() ? m + margin : m);
-  function page() {
+  function page(flushFacing = true, forceFacing = false) {
     column = 0;
     p = { w, h, id: d.id, index: pages.length, ops: [], issues: [] };
     pages.push(p);
@@ -458,20 +465,39 @@ export function compose(d: any, s: any): Page[] {
     }
     columnY = y;
     for (const op of p.ops) op.furniture = true;
-    if (!isVerso() && pendingFacing.length) {
-      const queued = pendingFacing.splice(0, pendingFacing.length);
-      for (const item of queued) {
+    if (flushFacing && (forceFacing || !isVerso()) && pendingFacing.length) {
+      const remaining: any[] = [];
+      let placed = 0;
+      for (const item of pendingFacing) {
+        if (
+          remaining.length ||
+          ((placed > 0 || y > columnY) && y + item.height > h - m - foot)
+        ) {
+          remaining.push(item);
+          continue;
+        }
         const from = p.ops.length;
         const nx = left;
         const ny = y;
         box(nx, ny, item.nw, item.height, item.spec.paper || "#ede7d9");
         p.ops.at(-1).opacity = item.spec.opacity ?? 1;
         box(nx, ny, 1.6, item.height, t.accent);
-        drawNoteLines(item.richLines, nx + 8, ny + 13, item.lh, item.fs, item.face, item.spec.color || t.ink, item.n.id);
+        drawNoteLines(
+          item.richLines,
+          nx + 8,
+          ny + 13,
+          item.lh,
+          item.fs,
+          item.face,
+          item.spec.color || t.ink,
+          item.n.id,
+        );
         for (const op of p.ops.slice(from)) op.note = item.n.id;
         y += item.height + 10;
-        columnY = Math.max(columnY, y);
+        placed++;
+        if (item.nw > avail) columnY = Math.max(columnY, y);
       }
+      pendingFacing.splice(0, pendingFacing.length, ...remaining);
     }
   }
   function advanceRegion() {
@@ -512,7 +538,7 @@ export function compose(d: any, s: any): Page[] {
   const img = mountedSlots.has("lead")
     ? undefined
     : t.image ||
-      (!["inline", "plate-inline"].includes(d.slots?.[0]?.role)
+      (!isInlineRole(d.slots?.[0]?.role)
         ? d.slots[0]?.asset || d.art[0]
         : undefined);
   let floatLeft = false;
@@ -522,9 +548,18 @@ export function compose(d: any, s: any): Page[] {
         ((d.firstFolio || 1) % 2 === 1) === (t.wrap === "inner")
           ? "left"
           : "right";
-    if (img && t.wrap !== "none") {
+    if (img && t.wrap !== "hidden" && !t.omit?.lead) {
       const ht = Math.min(h * 0.52, +t.height);
-      if (t.wrap === "margin") {
+      if (t.wrap === "none") {
+        const spec = t.placements?.lead || {};
+        lastImage = picture(
+          img,
+          spec.x ?? left,
+          spec.y ?? y,
+          spec.w || avail,
+          spec.h || ht,
+        );
+      } else if (t.wrap === "margin") {
         const width = Math.min(m - 10, t.placements?.lead?.w || m - 10);
         if (width < 20)
           p!.issues.push("Missing margin space · increase outer margin");
@@ -684,7 +719,7 @@ export function compose(d: any, s: any): Page[] {
   );
   let notes = [...d.notes],
     slots = d.slots
-      .slice(d.slots?.[0]?.role === "inline" ? 0 : 1)
+      .slice(isInlineRole(d.slots?.[0]?.role) ? 0 : 1)
       .filter((a: any) => !mountedSlots.has(a.id));
   const ends: any[] = [];
   let collecting = true;
@@ -1051,7 +1086,7 @@ export function compose(d: any, s: any): Page[] {
           );
           if (cursor < 0) continue;
           const begin = graphemes(displayText(original).slice(0, cursor)).length;
-          const empFont = match[1].length >= 3 ? (fonts[5] ? 5 : 1) : match[1].length === 2 ? 1 : 2;
+          const empFont = resolveStyledFont(f, match[1].length);
           for (let i = begin; i < begin + graphemes(match[2]).length; i++)
             a.letters[i] = {
               font: empFont,
@@ -1143,7 +1178,7 @@ export function compose(d: any, s: any): Page[] {
           : width(value, wf, size, tracking);
       };
       let start = 0;
-      const plan =
+      let plan =
         !hasExplicitLetters &&
         !verse &&
         !heading &&
@@ -1249,13 +1284,28 @@ export function compose(d: any, s: any): Page[] {
             (!a.language || a.language.startsWith("en")) &&
             (len > max || (end < words.length && max - len > max * 0.22))
           ) {
-            const split = len > max ? start : end;
+            let split = len > max ? (end > start ? end - 1 : start) : end;
+            if (len > max) {
+              while (split > start && (!words[split] || words[split].length <= 5))
+                split--;
+            }
             const word = words[split];
             if (word && word.length > 5) {
               const wf = wordFonts[split] ?? f;
               const segments = hyphenator.hyphenate(word);
-              const prefixWidth =
-                split === start ? 0 : len + (wordJoins[split] ? 0 : measureWord(" "));
+              let prefixWidth = 0;
+              if (split > start) {
+                if (len <= max) {
+                  prefixWidth = len + (wordJoins[split] ? 0 : measureWord(" "));
+                } else {
+                  for (let wi = start; wi < split; wi++) {
+                    prefixWidth +=
+                      (wi > start && !wordJoins[wi] ? measureWord(" ") : 0) +
+                      measureStyled(words[wi], wi);
+                  }
+                  if (!wordJoins[split]) prefixWidth += measureWord(" ");
+                }
+              }
               for (let n = segments.length - 1; n > 0; n--) {
                 const prefix = segments.slice(0, n).join("") + "-";
                 const pw = recipeFor(wf)
@@ -1267,6 +1317,26 @@ export function compose(d: any, s: any): Page[] {
                   wordJoins.splice(split, 1, wordJoins[split], false);
                   len = prefixWidth + pw;
                   end = split + 1;
+                  if (plan) {
+                    const rest = split + 1;
+                    if (words.length - rest > 3) {
+                      const sub = paragraphBreaks(
+                        words.slice(rest),
+                        avail,
+                        0,
+                        f,
+                        size,
+                        tracking,
+                        (v, wi) => measureStyled(v, wi < 0 ? -1 : wi + rest),
+                        wordJoins.slice(rest),
+                      );
+                      plan = new Int32Array(words.length);
+                      for (let k = 0; k < sub.length; k++)
+                        plan[rest + k] = rest + sub[k];
+                    } else {
+                      plan = null;
+                    }
+                  }
                   break;
                 }
               }
@@ -1404,7 +1474,7 @@ export function compose(d: any, s: any): Page[] {
         continue;
       }
       if (slot.role === "plate" || t.placements?.[slot.id]?.wrap === "plate") {
-        page();
+        page(false);
         picture(
           t.images?.[slot.id] || slot.asset,
           -t.bleed,
@@ -1463,7 +1533,10 @@ export function compose(d: any, s: any): Page[] {
     }
   }
   for (const n of notes) note(n, true);
-  if (pendingFacing.length) page();
+  while (pendingFacing.length) {
+    const force = !isVerso();
+    page(true, force);
+  }
   collecting = false;
   if (ends.length) {
     ensure(44);
@@ -1506,6 +1579,7 @@ export function compose(d: any, s: any): Page[] {
         clip: a.clip,
       },
     ];
+    const containerId = a.id;
     let mountedPartId = "";
     if (a.sourcePart) {
       const src = d.parts.find((v: any) => v.id === a.sourcePart);
@@ -1514,13 +1588,13 @@ export function compose(d: any, s: any): Page[] {
         return;
       }
       mountedPartId = src.id;
-      a = { ...a, text: clean(src.body), id: src.id };
+      a = { ...a, text: clean(src.body) };
     }
     if (a.missing) {
-      p.issues.push("Missing template region · " + a.id);
+      p.issues.push("Missing template region · " + containerId);
       return;
     }
-    if (a.asset) picture(a.asset, x, y, a.w, a.h, a.slot || a.id);
+    if (a.asset) picture(a.asset, x, y, a.w, a.h, a.slot || containerId);
     else if (a.text) {
       const fs = a.size || 12,
         face = a.font || 0;
@@ -1533,16 +1607,16 @@ export function compose(d: any, s: any): Page[] {
           fs,
           face,
           a.color || t.ink,
-          a.id,
+          mountedPartId || containerId,
         ),
       );
       if (a.h && lines.length * fs * (a.leading || 1.25) > a.h)
-        p.issues.push("Overset layer · " + a.id);
+        p.issues.push("Overset layer · " + (containerId || mountedPartId));
     } else if (a.color || !a.children) box(x, y, a.w, a.h, a.color || t.accent);
     for (const op of p.ops.slice(from))
       Object.assign(op, {
         transforms,
-        layer: a.id,
+        layer: containerId,
         opacity: a.opacity,
         gradient: a.gradient,
       });
@@ -1562,7 +1636,7 @@ export function compose(d: any, s: any): Page[] {
         box(x, noteY, 1.6, nh, t.accent);
         drawNoteLines(richLines, x + 8, noteY + 12, lh, fs, face, spec.color || t.ink, mn.id);
         for (const op of p.ops.slice(nf)) {
-          Object.assign(op, { transforms, note: mn.id, layer: a.id });
+          Object.assign(op, { transforms: chain, note: mn.id, layer: containerId });
         }
         noteY += nh + 6;
       }
@@ -1577,7 +1651,7 @@ export function compose(d: any, s: any): Page[] {
       box(x, y, n, a.h, c);
       box(x + a.w - n, y, n, a.h, c);
       for (const op of p.ops.slice(from))
-        Object.assign(op, { transforms, layer: a.id });
+        Object.assign(op, { transforms, layer: containerId });
     }
     for (const child of [...(a.children || [])].sort(
       (a, b) => (a.order || 0) - (b.order || 0),
@@ -1758,6 +1832,11 @@ function drawContent(ctx: any, a: any, img?: any) {
       ctx.beginPath();
       outline(a, (cmd, values) => ctx[cmd](...values));
       ctx.fill();
+      if (a.outline) {
+        ctx.lineWidth = a.outline;
+        ctx.strokeStyle = a.color;
+        ctx.stroke();
+      }
       return;
     }
     fonts[a.font]
@@ -1972,37 +2051,41 @@ export function bindDocument(d: any, s: any) {
   return {
     ...d,
     slots: d.slots.map((a: any, i: number) =>
-      i || a.role === "inline"
+      i || isInlineRole(a.role)
         ? bind(a, design.placements?.[a.id]?.anchorPart)
         : a,
     ),
     notes: d.notes.map((n: any) => bind(n, design.notes?.[n.id]?.anchorPart)),
   };
 }
+export function slicePartRange(bound: any, range: any) {
+  if (!Array.isArray(range) || range.length !== 2) return bound;
+  const [startId, endId] = range;
+  const from = startId ? bound.parts.findIndex((p: any) => p.id === startId) : 0;
+  const to = endId
+    ? bound.parts.findIndex((p: any) => p.id === endId)
+    : bound.parts.length - 1;
+  if (from < 0 || to < from) return bound;
+  const sliced = bound.parts.slice(from, to + 1);
+  const ids = new Set(sliced.map((p: any) => p.id));
+  return {
+    ...bound,
+    parts: sliced,
+    notes: bound.notes.filter((n: any) => !n.part_id || ids.has(n.part_id)),
+    slots: bound.slots.filter(
+      (a: any, i: number) =>
+        (!i && !isInlineRole(a.role)) ||
+        !a.part_id ||
+        ids.has(a.part_id),
+    ),
+    allNotes: bound.notes,
+  };
+}
 // Splits only the edition view. Source passages and their IDs remain intact.
 export function arrange(docs: any[], s: any) {
-  docs = docs.map((d) => {
-    const bound = bindDocument(d, s);
-    const range = s.design?.[d.id]?.partRange;
-    if (Array.isArray(range) && range.length === 2) {
-      const [startId, endId] = range;
-      const from = startId ? bound.parts.findIndex((p: any) => p.id === startId) : 0;
-      const to = endId
-        ? bound.parts.findIndex((p: any) => p.id === endId)
-        : bound.parts.length - 1;
-      if (from >= 0 && to >= from) {
-        const sliced = bound.parts.slice(from, to + 1);
-        const ids = new Set(sliced.map((p: any) => p.id));
-        return {
-          ...bound,
-          parts: sliced,
-          notes: bound.notes.filter((n: any) => !n.part_id || ids.has(n.part_id)),
-          allNotes: bound.notes,
-        };
-      }
-    }
-    return bound;
-  });
+  docs = docs.map((d) =>
+    slicePartRange(bindDocument(d, s), s.design?.[d.id]?.partRange),
+  );
   const children = new Map<string, any[]>();
   for (const child of docs) {
     const at = s.design[child.id]?.insertAfter;
@@ -2033,7 +2116,7 @@ export function arrange(docs: any[], s: any) {
     let first = true,
       parts: any[] = [],
       pending = d.notes,
-      remaining = d.slots.slice(d.slots?.[0]?.role === "inline" ? 0 : 1);
+      remaining = d.slots.slice(isInlineRole(d.slots?.[0]?.role) ? 0 : 1);
     for (const p of d.parts) {
       parts.push(p);
       if (!children.has(JSON.stringify([d.id, p.id])) && p !== d.parts.at(-1))
@@ -2055,7 +2138,7 @@ export function arrange(docs: any[], s: any) {
         parts,
         notes,
         allNotes: d.notes,
-        slots: d.slots?.[0]?.role === "inline" ? slots : [d.slots[0], ...slots],
+        slots: isInlineRole(d.slots?.[0]?.role) ? slots : [d.slots[0], ...slots],
         continuation: !first,
       });
       result.push(...(children.get(JSON.stringify([d.id, p.id])) || []));

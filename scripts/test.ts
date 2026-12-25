@@ -468,3 +468,357 @@ assert.ok(idxText.includes("I·") && idxText.includes("II·"), "Index must combi
 const localDiag = runLocalPreflight(twoVolBook, twoVolState, v2Out.pages, Object.values(twoVolBook.docs));
 assert.ok(Array.isArray(localDiag));
 console.log("Multi-col opener, punctuation glue, rotated exclusions, verso/rich notes, and cross-volume index passed");
+
+// Pass-3 regressions: partRange + audit, DP paragraphBreaks + hyphenate + overflowing joinPrev,
+// mountedNotes container ID & unclipped transforms, spread() verso parity, multi-volume Index parseDestination.
+
+// 1. partRange filtering + audit() produces zero phantom binding-loss diagnostics
+const rangedDoc = {
+  ...blocks,
+  id: "ranged-doc",
+  title: "Ranged Chronicle",
+  parts: [
+    { id: "rp-0", body: "Excluded opening passage with alpha marker." },
+    { id: "rp-1", body: "Included first passage with beta marker." },
+    { id: "rp-2", body: "Included second passage with gamma marker." },
+    { id: "rp-3", body: "Excluded closing passage with delta marker." },
+  ],
+  notes: [
+    { id: "rn-0", part_id: "rp-0", anchor: "alpha", text: "Note on excluded start." },
+    { id: "rn-1", part_id: "rp-1", anchor: "beta", text: "Note on included first." },
+    { id: "rn-2", part_id: "rp-2", anchor: "gamma", text: "Note on included second." },
+    { id: "rn-3", part_id: "rp-3", anchor: "delta", text: "Note on excluded end." },
+  ],
+  slots: [
+    { id: "lead", asset: "lead.png", role: "opener" },
+    { id: "sl-0", asset: "s0.png", role: "inline", part_id: "rp-0", anchor: "alpha" },
+    { id: "sl-1", asset: "s1.png", role: "inline", part_id: "rp-1", anchor: "beta" },
+    { id: "sl-3", asset: "s3.png", role: "inline", part_id: "rp-3", anchor: "delta" },
+  ],
+  art: ["lead.png", "s0.png", "s1.png", "s3.png"],
+};
+const rangedBook = {
+  title: "Ranged Book",
+  volumes: ["Volume I"],
+  docs: { "ranged-doc": rangedDoc },
+};
+const rangedState = {
+  ...compact,
+  orders: [["ranged-doc"]],
+  design: { "ranged-doc": { partRange: ["rp-1", "rp-2"] } },
+};
+const rangedOut = layout(rangedBook, rangedState, 0);
+const rangedOps = rangedOut.pages.flatMap((pg) => pg.ops);
+const placedParts = new Set(rangedOps.map((o) => o.part_id).filter(Boolean));
+const placedNotes = new Set(rangedOps.map((o) => o.note).filter(Boolean));
+const placedSlots = new Set(rangedOps.filter((o) => o.asset).map((o) => o.slot));
+assert.ok(placedParts.has("rp-1") && placedParts.has("rp-2"), "Included partRange passages must render");
+assert.ok(!placedParts.has("rp-0") && !placedParts.has("rp-3"), "Excluded partRange passages must not render");
+assert.ok(placedNotes.has("rn-1") && placedNotes.has("rn-2"), "Notes bound to included parts must render");
+assert.ok(!placedNotes.has("rn-0") && !placedNotes.has("rn-3"), "Notes bound to excluded parts must not render");
+assert.ok(placedSlots.has("lead") && placedSlots.has("sl-1"), "Opener and included inline slot must render");
+assert.ok(!placedSlots.has("sl-0") && !placedSlots.has("sl-3"), "Inline slots on excluded parts must not render");
+const rangedAudit = audit(rangedBook, rangedState, rangedOut.pages, ["ranged-doc"]);
+assert.deepEqual(
+  rangedAudit.issues,
+  [],
+  `partRange audit must produce zero phantom binding-loss diagnostics, got: ${JSON.stringify(rangedAudit.issues)}`,
+);
+
+// 2. DP paragraphBreaks + hyphenate with overflowing joinPrev tokens
+const narrowHyphenDoc = {
+  ...blocks,
+  id: "dp-joinprev",
+  title: "Overflowing Glue",
+  parts: [
+    {
+      id: "dp-1",
+      body:
+        "Intro *supercalifragilisticexpialidocious*, then **antidisestablishmentarianism**; " +
+        "and *electroencephalographically*! Followed by extraordinary measurements across " +
+        "narrow archival columns without dropping or tangling a single token.",
+    },
+  ],
+};
+const narrowHyphenPages = compose(narrowHyphenDoc, {
+  ...s,
+  settings: { w: 260, h: 520, margin: 40 },
+  design: {
+    "dp-joinprev": {
+      columns: 2,
+      channel: 12,
+      size: 11,
+      parts: { "dp-1": { hyphenate: true } },
+    },
+  },
+});
+const dpOps = narrowHyphenPages.flatMap((pg) => pg.ops).filter((o) => o.part_id === "dp-1");
+assert.ok(dpOps.length > 5, "Expected multiple composed ops for overflowing joinPrev paragraph");
+assert.ok(
+  dpOps.every((o) => Number.isFinite(o.x) && Number.isFinite(o.y) && Number.isFinite(o.w)),
+  "All DP-broken op coordinates must be finite",
+);
+const joinedDpText = dpOps.map((o) => o.text).join(" ");
+for (const token of ["Intro", "measurements", "archival", "token."]) {
+  assert.ok(joinedDpText.includes(token), `Missing expected token "${token}" after DP break + hyphenation`);
+}
+
+// 3. mountedNotes preserve real container ID and avoid layer's own clip transform
+const mountedDoc = {
+  ...blocks,
+  id: "mount-note-doc",
+  parts: [
+    { id: "main-p", body: "Main body prose." },
+    { id: "callout-p", body: "Mounted archival inscription with glacier seal." },
+  ],
+  notes: [
+    { id: "mn-1", part_id: "callout-p", anchor: "glacier", text: "Mounted note rendered beneath callout." },
+  ],
+};
+const mountedPages = compose(mountedDoc, {
+  ...s,
+  design: {
+    "mount-note-doc": {
+      layers: [
+        {
+          id: "callout-frame",
+          page: 0,
+          x: 44,
+          y: 150,
+          w: 170,
+          h: 42,
+          clip: true,
+          angle: 4,
+          sourcePart: "callout-p",
+        },
+      ],
+    },
+  },
+});
+const mountedOps = mountedPages.flatMap((pg) => pg.ops);
+const mountedTextOps = mountedOps.filter((o) => o.part_id === "callout-p");
+const mountedNoteOps = mountedOps.filter((o) => o.note === "mn-1");
+assert.ok(mountedTextOps.length > 0, "Expected mounted passage text ops");
+assert.ok(mountedNoteOps.length > 0, "Expected mounted note ops");
+assert.ok(
+  mountedTextOps.every((o) => o.layer === "callout-frame"),
+  "Mounted passage ops must keep real container ID (not overwritten by src.id)",
+);
+assert.ok(
+  mountedTextOps.some((o) => (o.transforms || []).some((tr: any) => tr.clip === true)),
+  "Mounted passage text should carry container clip transform",
+);
+assert.ok(
+  mountedNoteOps.every((o) => o.layer === "callout-frame"),
+  "Mounted note ops must preserve real container ID",
+);
+assert.ok(
+  mountedNoteOps.every((o) => !(o.transforms || []).some((tr: any) => tr.clip === true)),
+  "Mounted note ops must not be clipped by the layer's own clip box",
+);
+
+// 4. Physical verso parity in spread()
+const folioPages = [1, 2, 3, 4].map((folio, idx) => ({ w: 500, h: 700, id: `p${folio}`, index: idx, folio, ops: [], issues: [] }));
+assert.deepEqual(spread(folioPages, folioPages[0]).map((pg) => pg.folio), [1]);
+assert.deepEqual(spread(folioPages, folioPages[1]).map((pg) => pg.folio), [2, 3]);
+assert.deepEqual(spread(folioPages, folioPages[2]).map((pg) => pg.folio), [2, 3]);
+assert.deepEqual(spread(folioPages, folioPages[3]).map((pg) => pg.folio), [4]);
+// Subset starting on an odd folio (e.g. folio 3): must pair solo [3], never [3, 4] backwards
+const oddStartPages = [3, 4, 5].map((folio, idx) => ({ w: 500, h: 700, id: `o${folio}`, index: idx, folio, ops: [], issues: [] }));
+assert.deepEqual(
+  spread(oddStartPages, oddStartPages[0]).map((pg) => pg.folio),
+  [3],
+  "Odd starting folio must render as solo recto, not paired backwards with verso",
+);
+assert.deepEqual(
+  spread(oddStartPages, oddStartPages[1]).map((pg) => pg.folio),
+  [4, 5],
+  "Even folio 4 must pair with facing recto 5",
+);
+
+// 5. Multi-volume Index parseDestination() for "I·12" and "II·4"
+const mvDocs: Record<string, any> = {};
+const mv1: string[] = [];
+const mv2: string[] = [];
+for (let i = 1; i <= 12; i++) {
+  const id = `mv1-${i}`;
+  mv1.push(id);
+  mvDocs[id] = {
+    ...blocks,
+    id,
+    title: `Vol1 Work ${i}`,
+    parts: [{ id: `mv1p-${i}`, body: `Short page ${i}.` }],
+    indexTerms: i === 12 ? ["AlphaFolio12"] : [],
+  };
+}
+for (let i = 1; i <= 4; i++) {
+  const id = `mv2-${i}`;
+  mv2.push(id);
+  mvDocs[id] = {
+    ...blocks,
+    id,
+    title: `Vol2 Work ${i}`,
+    parts: [{ id: `mv2p-${i}`, body: `Short page ${i}.` }],
+    indexTerms: i === 4 ? ["BetaFolio4"] : [],
+  };
+}
+const mvBook = { title: "MultiVol Index", volumes: ["Volume I", "Volume II"], docs: mvDocs };
+const mvState = {
+  ...state,
+  orders: [mv1, mv2],
+  volumes: ["Volume I", "Volume II"],
+  settings: { index: true, contents: false },
+  design: {},
+};
+const mvVol2 = volumeComposer()(mvBook, mvState, 1);
+const mvIdxOps = mvVol2.pages
+  .filter((pg) => pg.generated === "Index")
+  .flatMap((pg) => pg.ops.filter((o) => o.type === "text" && o.destination));
+const alphaOp = mvIdxOps.find((o) => String(o.text || "").includes("I·12"));
+const betaOp = mvIdxOps.find((o) => String(o.text || "").includes("II·4"));
+assert.ok(alphaOp, "Expected Index locator op containing I·12");
+assert.ok(betaOp, "Expected Index locator op containing II·4");
+assert.deepEqual(alphaOp.destination, { volume: 0, folio: 12 }, "I·12 must parse to { volume: 0, folio: 12 }");
+assert.deepEqual(betaOp.destination, { volume: 1, folio: 4 }, "II·4 must parse to { volume: 1, folio: 4 }");
+
+// 6. plate-inline at d.slots[0] is bound, composed, and passes audit() cleanly
+const plateInlineDoc = {
+  ...blocks,
+  id: "plate-inline-doc",
+  title: "Inline Plate Work",
+  parts: [
+    { id: "pi-1", body: "Opening glacier passage anchoring the inline plate." },
+    { id: "pi-2", body: "Continuing prose after the inline plate." },
+  ],
+  notes: [],
+  slots: [
+    {
+      id: "plate-0",
+      asset: "plate.png",
+      role: "plate-inline",
+      anchor: "glacier",
+      caption: "Archival inline plate",
+    },
+  ],
+  art: ["plate.png"],
+};
+const plateInlineBook = {
+  title: "Plate Inline Book",
+  volumes: ["Volume I"],
+  docs: { "plate-inline-doc": plateInlineDoc },
+};
+const plateInlineState = {
+  ...compact,
+  orders: [["plate-inline-doc"]],
+  design: {},
+};
+const boundPlateInline = bindDocument(plateInlineDoc, plateInlineState);
+assert.equal(
+  boundPlateInline.slots[0].part_id,
+  "pi-1",
+  "plate-inline at d.slots[0] must bind to matching passage",
+);
+assert.ok(
+  !boundPlateInline.slots[0].unresolved,
+  "plate-inline at d.slots[0] must not be marked unresolved",
+);
+const plateInlineOut = layout(plateInlineBook, plateInlineState, 0);
+const plateInlineImages = plateInlineOut.pages
+  .flatMap((pg) => pg.ops)
+  .filter((o) => o.type === "image");
+assert.ok(
+  plateInlineImages.some((o) => o.slot === "plate-0" && o.asset === "plate.png"),
+  "plate-inline at d.slots[0] must compose as its named inline slot",
+);
+assert.ok(
+  !plateInlineImages.some((o) => o.slot === "lead"),
+  "plate-inline at d.slots[0] must not be hijacked as a lead opener image",
+);
+assert.deepEqual(
+  audit(plateInlineBook, plateInlineState, plateInlineOut.pages, ["plate-inline-doc"]).issues,
+  [],
+  "plate-inline at d.slots[0] must pass audit() with zero Missing pictures binding diagnostics",
+);
+
+// 7. Multi-column wide pendingFacing notes overflow onto subsequent page instead of painting past bottom margin
+const facingOverflowDoc = {
+  ...blocks,
+  id: "facing-overflow-doc",
+  firstFolio: 2,
+  title: "Wide Facing Notes",
+  parts: [
+    {
+      id: "fp-0",
+      body: "Verso passage carrying five wide facing notes anchored on alpha, beta, gamma, delta, and epsilon.",
+    },
+    ...Array.from({ length: 18 }, (_, i) => ({
+      id: `fp-${i + 1}`,
+      body: `Multi-column prose block ${i + 1} with archival commentary across glacier ridges and coastal measurements.`,
+    })),
+  ],
+  notes: ["alpha", "beta", "gamma", "delta", "epsilon"].map((anchor, idx) => ({
+    id: `fn-${idx + 1}`,
+    part_id: "fp-0",
+    anchor,
+    text:
+      `Extended facing commentary ${idx + 1}: ` +
+      "Archival provenance and field survey annotations. ".repeat(16),
+  })),
+  slots: [],
+  art: [],
+};
+const facingNotesDesign: Record<string, any> = {};
+for (let i = 1; i <= 5; i++) {
+  facingNotesDesign[`fn-${i}`] = { mode: "facing", width: 340 };
+}
+const facingPages = compose(facingOverflowDoc, {
+  ...s,
+  settings: { w: 504, h: 684, margin: 49 },
+  design: {
+    "facing-overflow-doc": {
+      columns: 2,
+      channel: 14,
+      notes: facingNotesDesign,
+    },
+  },
+});
+const placedFacingIds = new Set(
+  facingPages.flatMap((pg) => pg.ops.filter((o) => o.note).map((o) => o.note)),
+);
+assert.equal(placedFacingIds.size, 5, "All five wide facing notes must be placed");
+const facingNotePageIndices = new Set(
+  facingPages
+    .filter((pg) => pg.ops.some((o) => o.note))
+    .map((pg) => pg.index),
+);
+assert.ok(
+  facingNotePageIndices.size >= 2,
+  `Wide pendingFacing notes must overflow onto a subsequent page (found on pages ${[...facingNotePageIndices].join(", ")})`,
+);
+assert.ok(
+  !facingPages.flatMap((pg) => pg.issues).some((msg) => /outside trim/i.test(msg)),
+  `Overflowing pendingFacing notes must not emit Outside trim diagnostics, got: ${JSON.stringify(facingPages.flatMap((pg) => pg.issues))}`,
+);
+for (const pg of facingPages) {
+  const noteBoxes = pg.ops.filter((o) => o.note && o.type === "box" && o.w > 2);
+  for (const nb of noteBoxes) {
+    assert.ok(
+      nb.y + nb.h <= pg.h - 49 + 0.5,
+      `Facing note ${nb.note} on page ${pg.index} painted past bottom margin (${nb.y + nb.h} > ${pg.h - 49})`,
+    );
+  }
+  const wideBoxes = noteBoxes.filter((o) => o.w > 200);
+  const col2Ops = pg.ops.filter((o) => o.column === 1 && o.type === "text");
+  if (wideBoxes.length && col2Ops.length) {
+    const wideBottom = Math.max(...wideBoxes.map((o) => o.y + o.h));
+    const col2Top = Math.min(...col2Ops.map((o) => o.y - o.size));
+    assert.ok(
+      col2Top >= wideBottom - 1,
+      `Column 2 text must start below wide facing notes (${col2Top} < ${wideBottom})`,
+    );
+  }
+}
+
+console.log(
+  "Pass-3 regressions passed: partRange audit, DP joinPrev+hyphenate, mountedNotes, spread parity, multi-volume Index destinations, plate-inline slot[0], multi-col pendingFacing overflow",
+);

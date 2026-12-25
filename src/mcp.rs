@@ -157,7 +157,14 @@ pub fn catalog() -> V {
             "render_spread",
             "Render facing physical pages (or isolated single work) to PNG and store a proof URL.",
             &["publication", "id"],
-            &["page", "target", "revision", "alternative", "isolated"]
+            &[
+                "page",
+                "target",
+                "revision",
+                "alternative",
+                "isolated",
+                "component"
+            ]
         ),
         tool(
             "render_contact_sheet",
@@ -505,5 +512,9 @@ mod tests {
         assert!(edit_alt["inputSchema"]["properties"]["label"].is_object());
         let render = list.iter().find(|t| t["name"] == "render_spread").unwrap();
         assert!(render["inputSchema"]["properties"]["isolated"].is_object());
+        assert_eq!(
+            render["inputSchema"]["properties"]["component"]["enum"],
+            json!(["interior", "cover", "mask", "endpaper"])
+        );
     }
 }

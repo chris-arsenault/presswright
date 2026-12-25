@@ -1,4 +1,4 @@
-import { fonts, style, type Page } from "./engine";
+import { bindDocument, fonts, slicePartRange, style, type Page } from "./engine";
 
 // A reference occupies one fixed-height line. Looking up the final number can
 // change its ink but never the page count, even for reciprocal references.
@@ -72,8 +72,13 @@ export function audit(book: any, s: any, pages: Page[], ids: string[]) {
     }
   }
   for (const id of ids) {
-    const d = book.docs[id],
-      t = style(d, s);
+    const rawDoc = book.docs[id],
+      t = style(rawDoc, s),
+      range = s.design?.[id]?.partRange,
+      d =
+        Array.isArray(range) && range.length === 2
+          ? slicePartRange(bindDocument(rawDoc, s), range)
+          : rawDoc;
     function check(kind: keyof typeof tally, key: string) {
       tally[kind].expected++;
       if (found.has(JSON.stringify([id, kind, key]))) tally[kind].placed++;
@@ -90,11 +95,14 @@ export function audit(book: any, s: any, pages: Page[], ids: string[]) {
     for (const n of d.notes) check("notes", n.id);
     if (
       t.imageRequired ||
-      (!d.slots.length && (t.image || d.art[0]) && t.wrap !== "none")
+      (!d.slots.length &&
+        (t.image || d.art[0]) &&
+        t.wrap !== "hidden" &&
+        !t.omit?.lead)
     )
       check("pictures", "lead");
     d.slots.forEach((a: any, i: number) => {
-      const opener = !i && a.role !== "inline";
+      const opener = !i && !["inline", "plate-inline"].includes(a.role);
       if ((opener && t.imageRequired) || a.required === false) return;
       check("pictures", opener ? "lead" : a.id);
     });

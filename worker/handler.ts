@@ -240,23 +240,42 @@ async function inspectOutput(uid: string, args: any) {
       fs.mkdirSync(path.join(tmp, variant));
     }
     const vol = Number(jobReq.volume ?? 0);
-    const targetDoc =
-      jobReq.id || jobReq.ids?.[0] || state.orders?.[vol]?.[0] || Object.keys(book.docs || {})[0];
     const rendered = await executeWorkerOp({
       root: tmp,
       op: "render_spread",
       args: {
-        id: targetDoc,
-        page: pageIdx,
-        isolated: true,
-        revision: rev,
+        volume: vol,
+        volumePage: pageIdx,
         component: jobReq.component,
+        action: mode,
+        revision: rev,
+        ...(jobReq.id ? { id: jobReq.id } : {}),
+        ...(jobReq.ids ? { ids: jobReq.ids } : {}),
       },
       book,
       state,
       resourceDir,
       fetchAssets: (keys, variant) => fetchAssets(uid, tmp, keys, variant),
     });
+    if (Array.isArray(rendered.plates) && rendered.plates.length) {
+      const files: Array<{ name: string; url: string }> = [];
+      const images: string[] = [];
+      for (const plate of rendered.plates) {
+        const outFile = `${randomUUID()}.png`;
+        const pngBuf = Buffer.from(plate.png, "base64");
+        await storeProof(uid, rev, outFile, pngBuf);
+        files.push({ name: plate.name, url: "/proofs/" + outFile });
+        images.push(plate.png);
+      }
+      return {
+        files,
+        page,
+        revision: rev,
+        png: images[0],
+        images,
+        nativeFallback: true,
+      };
+    }
     const outFile = `${randomUUID()}.png`;
     const pngBuf = Buffer.from(rendered.png, "base64");
     await storeProof(uid, rev, outFile, pngBuf);

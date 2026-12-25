@@ -16,7 +16,19 @@ self.onmessage = ({ data }) => {
     const { pages, toc } = compose(book, data.s, data.vol);
     const local = pages
       .filter((p) => owns(p, data.id))
-      .map((p) => isolate(p, data.id));
+      .map((p) => isolate(p, data.id))
+      .sort((a, b) => (a.folio ?? 0) - (b.folio ?? 0));
+
+    let isolatedPages: any[] = local;
+    if (!data.context && !data.sandbox && data.includeFacing && local.length > 0) {
+      const firstFolio = local[0]?.folio;
+      if (typeof firstFolio === "number" && firstFolio > 1 && firstFolio % 2 === 1) {
+        const prevPage = pages.find((p) => p.folio === firstFolio - 1);
+        if (prevPage && !owns(prevPage, data.id)) {
+          isolatedPages = [{ ...isolate(prevPage, data.id), facingNeighbor: true }, ...local];
+        }
+      }
+    }
 
     let sandboxPages: any[] = [];
     let sandboxFit: { sandboxCount: number; actualCount: number; fits: boolean } | null = null;
@@ -97,7 +109,7 @@ self.onmessage = ({ data }) => {
         ]),
       ),
       key: data.key,
-      pages: data.sandbox ? sandboxPages : local,
+      pages: data.sandbox ? sandboxPages : isolatedPages,
       sandboxFit,
       physical: data.context ? pages : [],
       toc,

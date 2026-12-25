@@ -1,6 +1,14 @@
-use crate::{id, key, merge};
+use crate::{id, key, merge, yarnomancy::hex};
 use serde_json::{Value as V, json};
-use std::collections::HashSet;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+
+const MAX_APPROVAL_HISTORY: usize = 20;
+
+fn json_sha(v: &V) -> String {
+    let bytes = serde_json::to_vec(v).unwrap_or_default();
+    hex(&Sha256::digest(&bytes))
+}
 
 pub fn apply(s: &mut V, docs: &V, a: &V) -> Result<(), String> {
     let prior = s.clone();
@@ -144,6 +152,8 @@ pub fn apply(s: &mut V, docs: &V, a: &V) -> Result<(), String> {
                             | "cropMarks"
                             | "bleedEdges"
                             | "binding"
+                            | "bindingLoss"
+                            | "strictPpi"
                             | "fontRights"
                             | "safe"
                             | "minRule"
@@ -152,6 +162,7 @@ pub fn apply(s: &mut V, docs: &V, a: &V) -> Result<(), String> {
                             | "index"
                             | "contents"
                             | "ppi"
+                            | "ppiBySlot"
                             | "inkLimit"
                             | "blackText"
                             | "synonyms"
@@ -224,6 +235,29 @@ pub fn apply(s: &mut V, docs: &V, a: &V) -> Result<(), String> {
                 return Err("A frame contour requires normalized x,y point pairs".into());
             }
         }
+        let range = &s["design"][doc_id]["partRange"];
+        if !range.is_null() {
+            let parts = d["parts"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            let valid = range
+                .as_array()
+                .filter(|arr| arr.len() == 2)
+                .and_then(|arr| {
+                    let start_id = arr[0].as_str()?;
+                    let end_id = arr[1].as_str()?;
+                    let start_idx = parts
+                        .iter()
+                        .position(|p| p["id"].as_str() == Some(start_id))?;
+                    let end_idx = parts
+                        .iter()
+                        .position(|p| p["id"].as_str() == Some(end_id))?;
+                    (start_idx <= end_idx).then_some(())
+                });
+            if valid.is_none() {
+                return Err(format!(
+                    "Invalid partRange for {doc_id}: expected [start_id, end_id] passage IDs in order"
+                ));
+            }
+        }
         let num = |k: &str| effective[k].as_f64().unwrap_or(-1.);
         if !(230.0..=3000.).contains(&num("w"))
             || !(300.0..=3000.).contains(&num("h"))
@@ -242,12 +276,33 @@ pub fn apply(s: &mut V, docs: &V, a: &V) -> Result<(), String> {
     for change in a["changes"].as_array().into_iter().flatten() {
         if change["patch"]["review"] == "Approved" {
             let k = key(change, "id")?;
+            if s["approvals"][k].is_object() {
+                let prev = s["approvals"][k].clone();
+                if !s["approvalHistory"].is_object() {
+                    s["approvalHistory"] = json!({});
+                }
+                if !s["approvalHistory"][k].is_array() {
+                    s["approvalHistory"][k] = json!([]);
+                }
+                if let Some(hist) = s["approvalHistory"][k].as_array_mut() {
+                    hist.insert(0, prev);
+                    hist.truncate(MAX_APPROVAL_HISTORY);
+                }
+            }
+            let source_sha = a["sourceSha"]
+                .as_str()
+                .or_else(|| docs[k]["sha"].as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| json_sha(&docs[k]));
+            let design_hash = json_sha(&s["design"][k]);
             s["approvals"][k] = json!({
                 "revision": s["revision"].as_u64().unwrap_or(0) + 1,
                 "author": a["author"],
                 "scope": "occurrence",
                 "design": s["design"][k],
-                "source": docs[k]["page_id"]
+                "source": docs[k]["page_id"],
+                "sourceSha": source_sha,
+                "designHash": design_hash
             });
         }
     }
@@ -354,8 +409,8 @@ pub fn reconcile(old: &V, new: &V, s: &mut V) -> V {
             };
             thread["currentTarget"] = target;
         }
-        let mut split_merge_from: std::collections::HashMap<String, Vec<String>> =
-            std::collections::HashMap::new();
+        let mut split_merge_from: HashMap<String, Vec<String>> = HashMap::new();
+        let mut exact_map: HashMap<String, String> = HashMap::new();
         for mapping in &maps {
             let (Some(from), Some(to)) = (mapping["from"].as_str(), mapping["to"].as_str()) else {
                 continue;
@@ -405,7 +460,17 @@ pub fn reconcile(old: &V, new: &V, s: &mut V) -> V {
                     }
                 }
             }
+            exact_map.insert(from.to_string(), to.to_string());
             migrated.push(json!({"id": k, "from": from, "to": to}));
+        }
+        if !exact_map.is_empty()
+            && let Some(range) = s["design"][k]["partRange"].as_array_mut()
+        {
+            for endpoint in range.iter_mut() {
+                if let Some(mapped) = endpoint.as_str().and_then(|eid| exact_map.get(eid)) {
+                    *endpoint = json!(mapped);
+                }
+            }
         }
         for (_, proposal) in s["proposals"].as_object().into_iter().flatten() {
             if proposal["id"] == *k && !parts.iter().any(|p| p == &proposal["part"]) {
@@ -418,6 +483,49 @@ pub fn reconcile(old: &V, new: &V, s: &mut V) -> V {
                 "Removed from source. Previous design retained in history".into(),
             );
             continue;
+        }
+        if !s["design"][k]["partRange"].is_null() {
+            let range = s["design"][k]["partRange"].clone();
+            if let Some(arr) = range.as_array()
+                && arr.len() == 2
+            {
+                let start_idx = arr[0]
+                    .as_str()
+                    .and_then(|sid| parts.iter().position(|p| p["id"].as_str() == Some(sid)));
+                let end_idx = arr[1]
+                    .as_str()
+                    .and_then(|eid| parts.iter().position(|p| p["id"].as_str() == Some(eid)));
+                match (start_idx, end_idx) {
+                    (Some(si), Some(ei)) if si <= ei => {}
+                    (Some(_), Some(_)) => {
+                        report(
+                            k,
+                            format!("partRange {range} invalidated by passage reorder"),
+                        );
+                        s["design"][k]["partRange"] = V::Null;
+                    }
+                    _ => {
+                        let mut missing = Vec::new();
+                        if start_idx.is_none() {
+                            missing.push(arr[0].to_string());
+                        }
+                        if end_idx.is_none() && arr[1] != arr[0] {
+                            missing.push(arr[1].to_string());
+                        }
+                        report(
+                            k,
+                            format!(
+                                "partRange endpoint removed from source: {}",
+                                missing.join(", ")
+                            ),
+                        );
+                        s["design"][k]["partRange"] = V::Null;
+                    }
+                }
+            } else {
+                report(k, format!("Invalid partRange cleared: {range}"));
+                s["design"][k]["partRange"] = V::Null;
+            }
         }
         if doc["page_id"] != next[k]["page_id"] {
             report(k, "Placement now references a different page".into());
@@ -602,5 +710,242 @@ mod tests {
         assert_eq!(receipt["migrations"][0]["to"], json!("p2"));
         assert_eq!(state["design"]["d1"]["parts"]["p2"]["tracking"], json!(1.2));
         assert_eq!(state["threads"][0]["currentTarget"]["part"], json!("p2"));
+    }
+
+    fn multi_part_book(sha: &str, parts: V, lineage: Option<V>) -> V {
+        let mut doc = json!({
+            "title": "Chapter",
+            "page_id": "pg1",
+            "parts": parts
+        });
+        if let Some(l) = lineage {
+            doc["lineage"] = l;
+        }
+        normalize_package(json!({
+            "title": "Book",
+            "sha": sha,
+            "orders": [["d1"]],
+            "docs": {"d1": doc}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn apply_exempts_binding_loss_and_strict_ppi_from_lock_and_approval_reset() {
+        let book = sample_book("p1", "Hello", None);
+        let mut state = json!({
+            "revision": 2,
+            "design": {"d1": {"locked": true, "review": "Approved"}},
+            "threads": [],
+            "templates": {},
+            "settings": {},
+            "orders": [["d1"]],
+            "volumes": ["Volume 1"],
+            "history": [],
+            "proposals": {}
+        });
+        apply(
+            &mut state,
+            &book["docs"],
+            &json!({
+                "settings": {
+                    "bindingLoss": 30,
+                    "strictPpi": true,
+                    "ppiBySlot": {"lead": 300, "inline": 250}
+                }
+            }),
+        )
+        .expect("proof-only settings must not violate lock or reset approval");
+        assert_eq!(state["settings"]["bindingLoss"], json!(30));
+        assert_eq!(state["settings"]["strictPpi"], json!(true));
+        assert_eq!(state["settings"]["ppiBySlot"]["lead"], json!(300));
+        assert_eq!(state["design"]["d1"]["review"], json!("Approved"));
+        assert_eq!(state["design"]["d1"]["locked"], json!(true));
+    }
+
+    #[test]
+    fn apply_validates_part_range() {
+        let book = multi_part_book(
+            "sha-1",
+            json!([
+                {"id": "p1", "body": "One"},
+                {"id": "p2", "body": "Two"},
+                {"id": "p3", "body": "Three"}
+            ]),
+            None,
+        );
+        let base_state = || {
+            json!({
+                "revision": 0,
+                "design": {},
+                "threads": [],
+                "templates": {},
+                "settings": {},
+                "orders": [["d1"]],
+                "volumes": ["Volume 1"],
+                "history": [],
+                "proposals": {}
+            })
+        };
+
+        let mut state = base_state();
+        apply(
+            &mut state,
+            &book["docs"],
+            &json!({"changes": [{"id": "d1", "patch": {"partRange": ["p1", "p3"]}}]}),
+        )
+        .expect("valid range succeeds");
+        assert_eq!(state["design"]["d1"]["partRange"], json!(["p1", "p3"]));
+
+        // Single-passage range and clearing with null succeed.
+        apply(
+            &mut state,
+            &book["docs"],
+            &json!({"changes": [{"id": "d1", "patch": {"partRange": ["p2", "p2"]}}]}),
+        )
+        .expect("single-part range succeeds");
+        apply(
+            &mut state,
+            &book["docs"],
+            &json!({"changes": [{"id": "d1", "patch": {"partRange": null}}]}),
+        )
+        .expect("null clears partRange");
+        assert!(state["design"]["d1"].get("partRange").is_none());
+
+        // Inverted order fails.
+        let mut bad = base_state();
+        assert!(
+            apply(
+                &mut bad,
+                &book["docs"],
+                &json!({"changes": [{"id": "d1", "patch": {"partRange": ["p3", "p1"]}}]}),
+            )
+            .is_err()
+        );
+
+        // Missing endpoint ID fails.
+        let mut bad = base_state();
+        assert!(
+            apply(
+                &mut bad,
+                &book["docs"],
+                &json!({"changes": [{"id": "d1", "patch": {"partRange": ["p1", "p99"]}}]}),
+            )
+            .is_err()
+        );
+
+        // Wrong array length fails.
+        let mut bad = base_state();
+        assert!(
+            apply(
+                &mut bad,
+                &book["docs"],
+                &json!({"changes": [{"id": "d1", "patch": {"partRange": ["p1"]}}]}),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn reconcile_migrates_and_checks_part_range() {
+        let old = multi_part_book(
+            "sha-old",
+            json!([
+                {"id": "p1", "body": "One"},
+                {"id": "p2", "body": "Two"},
+                {"id": "p3", "body": "Three"}
+            ]),
+            None,
+        );
+        let migrated_new = multi_part_book(
+            "sha-new-1",
+            json!([
+                {"id": "p1b", "body": "One"},
+                {"id": "p2", "body": "Two"},
+                {"id": "p3b", "body": "Three"}
+            ]),
+            Some(json!([
+                {"from": "p1", "to": "p1b"},
+                {"from": "p3", "to": "p3b"}
+            ])),
+        );
+        let mut state = json!({
+            "revision": 1,
+            "design": {"d1": {"partRange": ["p1", "p3"]}},
+            "threads": [],
+            "templates": {},
+            "settings": {},
+            "orders": [["d1"]],
+            "volumes": ["Volume 1"],
+            "history": [],
+            "proposals": {}
+        });
+        let receipt = reconcile(&old, &migrated_new, &mut state);
+        assert_eq!(state["design"]["d1"]["partRange"], json!(["p1b", "p3b"]));
+        assert!(
+            !receipt["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["reason"].as_str().unwrap_or("").contains("partRange"))
+        );
+
+        // Now remove an endpoint from source and verify reconciliation reports a finding and clears partRange.
+        let removed_new = multi_part_book(
+            "sha-new-2",
+            json!([
+                {"id": "p1b", "body": "One"},
+                {"id": "p2", "body": "Two"}
+            ]),
+            None,
+        );
+        let receipt2 = reconcile(&migrated_new, &removed_new, &mut state);
+        assert!(
+            receipt2["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["reason"].as_str().unwrap_or("").contains("partRange"))
+        );
+        assert!(state["design"]["d1"]["partRange"].is_null());
+    }
+
+    #[test]
+    fn apply_records_approval_hashes_and_bounded_history() {
+        let book = multi_part_book("sha-1", json!([{"id": "p1", "body": "One"}]), None);
+        let mut state = json!({
+            "revision": 0,
+            "design": {},
+            "threads": [],
+            "templates": {},
+            "settings": {},
+            "orders": [["d1"]],
+            "volumes": ["Volume 1"],
+            "history": [],
+            "proposals": {}
+        });
+        for i in 0..(MAX_APPROVAL_HISTORY + 5) {
+            state["revision"] = json!(i as u64);
+            apply(
+                &mut state,
+                &book["docs"],
+                &json!({
+                    "author": format!("editor-{i}"),
+                    "changes": [{"id": "d1", "patch": {"review": "Approved", "margin": 40 + (i % 10)}}]
+                }),
+            )
+            .expect("approval succeeds");
+        }
+        let approval = &state["approvals"]["d1"];
+        assert_eq!(approval["scope"], json!("occurrence"));
+        assert_eq!(approval["source"], json!("pg1"));
+        assert_eq!(approval["sourceSha"].as_str().map(str::len), Some(64));
+        assert_eq!(approval["designHash"].as_str().map(str::len), Some(64));
+        let hist = state["approvalHistory"]["d1"].as_array().unwrap();
+        assert_eq!(hist.len(), MAX_APPROVAL_HISTORY);
+        assert_eq!(
+            hist[0]["author"],
+            json!(format!("editor-{}", MAX_APPROVAL_HISTORY + 3))
+        );
     }
 }

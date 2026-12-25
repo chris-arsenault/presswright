@@ -12,14 +12,40 @@ import {
 import { send } from "../api";
 import { useStudio } from "../store";
 import { MediaImg } from "./ArtDeck";
+import { Segmented } from "./Scrubber";
+
+function PreviewSummary({ title, result }: { title: string; result: any }) {
+  const changedCount = result?.changed?.length || 0;
+  const invalidatedCount = result?.invalidated?.length || 0;
+  const migrationsCount = result?.migrations?.length || 0;
+  const findingsCount = result?.findings?.length || 0;
+  const affectedCount = result?.impact?.changes?.length || 0;
+  return (
+    <>
+      <strong>
+        {title} · {changedCount} works changed · {invalidatedCount} approvals invalidated ·{" "}
+        {migrationsCount} migrations · {findingsCount} findings
+      </strong>
+      {result?.impact && (
+        <small>
+          Pages: {(result.impact.before || []).join("/")} → {(result.impact.after || []).join("/")}{" "}
+          · {affectedCount} affected work{affectedCount === 1 ? "" : "s"}
+        </small>
+      )}
+      {result?.impactError && (
+        <small>Impact preview unavailable: {String(result.impactError)}</small>
+      )}
+    </>
+  );
+}
 
 export function SyncDrawer() {
   const {
     book,
     committed,
     draft,
-    branch,
-    dirty,
+    docId,
+    selectedSlot,
     syncOpen,
     setSyncOpen,
     commit,
@@ -29,9 +55,15 @@ export function SyncDrawer() {
   } = useStudio();
 
   const [busy, setBusy] = useState(false);
-  const [pullPreview, setPullPreview] = useState<any>(null);
+  const [pullPreview, setPullPreview] = useState<{
+    action: "pull" | "rebind";
+    edition?: string;
+    result: any;
+  } | null>(null);
   const [pkgPreview, setPkgPreview] = useState<{ pkg: any; result: any } | null>(null);
   const [rebindEdition, setRebindEdition] = useState("");
+  const [reqKind, setReqKind] = useState<"note" | "artwork" | "sequence">("note");
+  const [reqBody, setReqBody] = useState("");
   const [copyfitPreview, setCopyfitPreview] = useState<{
     pid: string;
     url?: string;
@@ -45,16 +77,32 @@ export function SyncDrawer() {
   const pendingSource = Object.entries(draft.pendingSource || {}) as Array<[string, any]>;
 
   async function ensureClean() {
-    if (!dirty) return true;
+    if (!useStudio.getState().dirty) return true;
     return await commit("Save before source sync");
   }
 
-  async function reloadAll() {
-    const [opened, st] = await Promise.all([
-      send("open_publication"),
-      branch ? send("state", { alternative: branch }) : Promise.resolve(null),
-    ]);
-    syncFromServer(st || opened.state, opened.book);
+  async function reloadAll(successToast?: string) {
+    const opened = await send("open_publication");
+    const activeBranch = useStudio.getState().branch;
+    if (activeBranch) {
+      try {
+        const st = await send("state", { alternative: activeBranch });
+        syncFromServer(st, opened.book);
+        if (successToast) setToast(successToast);
+        return;
+      } catch {
+        useStudio.getState().setBranch("", opened.state);
+        syncFromServer(opened.state, opened.book);
+        setToast(
+          successToast
+            ? `${successToast} (cleared stale branch "${activeBranch}")`
+            : `Cleared stale branch "${activeBranch}" after source update`,
+        );
+        return;
+      }
+    }
+    syncFromServer(opened.state, opened.book);
+    if (successToast) setToast(successToast);
   }
 
   async function previewYarnPull() {
@@ -67,7 +115,7 @@ export function SyncDrawer() {
         action: "pull",
         preview: true,
       });
-      setPullPreview(res);
+      setPullPreview({ action: "pull", result: res });
     } catch (err: any) {
       setToast(err.message || String(err));
     } finally {
@@ -75,20 +123,20 @@ export function SyncDrawer() {
     }
   }
 
-  async function acceptYarnPull() {
-    if (!pullPreview) return;
+  async function previewRebindWorkingEdition() {
+    const edition = rebindEdition.trim();
+    if (!edition) return;
     setBusy(true);
     try {
+      if (!(await ensureClean())) return;
       const rev = useStudio.getState().committed.revision;
-      await send("sync_manuscript", {
+      const res = await send("sync_manuscript", {
         expected: rev,
-        action: "pull",
-        preview: false,
-        stamp: pullPreview.source,
+        action: "rebind",
+        edition,
+        preview: true,
       });
-      await reloadAll();
-      setPullPreview(null);
-      setToast("Synced latest Yarnomancy snapshot");
+      setPullPreview({ action: "rebind", edition, result: res });
     } catch (err: any) {
       setToast(err.message || String(err));
     } finally {
@@ -96,21 +144,27 @@ export function SyncDrawer() {
     }
   }
 
-  async function rebindWorkingEdition() {
-    if (!rebindEdition.trim()) return;
+  async function acceptYarnSync() {
+    if (!pullPreview) return;
     setBusy(true);
     try {
       if (!(await ensureClean())) return;
       const rev = useStudio.getState().committed.revision;
       await send("sync_manuscript", {
         expected: rev,
-        action: "rebind",
-        edition: rebindEdition.trim(),
+        action: pullPreview.action,
+        ...(pullPreview.edition ? { edition: pullPreview.edition } : {}),
         preview: false,
+        stamp: pullPreview.result.source,
       });
-      await reloadAll();
-      setRebindEdition("");
-      setToast("Rebound publication to working Yarnomancy edition");
+      const isRebind = pullPreview.action === "rebind";
+      setPullPreview(null);
+      if (isRebind) setRebindEdition("");
+      await reloadAll(
+        isRebind
+          ? "Rebound publication to working Yarnomancy edition"
+          : "Synced latest Yarnomancy snapshot",
+      );
     } catch (err: any) {
       setToast(err.message || String(err));
     } finally {
@@ -144,6 +198,7 @@ export function SyncDrawer() {
     if (!pkgPreview) return;
     setBusy(true);
     try {
+      if (!(await ensureClean())) return;
       const rev = useStudio.getState().committed.revision;
       await send("refresh_package", {
         expected: rev,
@@ -151,9 +206,8 @@ export function SyncDrawer() {
         preview: false,
         stamp: pkgPreview.result.source,
       });
-      await reloadAll();
       setPkgPreview(null);
-      setToast("Applied manuscript package refresh");
+      await reloadAll("Applied manuscript package refresh");
     } catch (err: any) {
       setToast(err.message || String(err));
     } finally {
@@ -164,14 +218,19 @@ export function SyncDrawer() {
   async function resolveFinding(bindingKey: string, targetPart?: string) {
     setBusy(true);
     try {
+      if (!(await ensureClean())) return;
       const rev = useStudio.getState().committed.revision;
-      await send("resolve_binding", {
+      const res = await send("resolve_binding", {
         expected: rev,
         binding: bindingKey,
         ...(targetPart ? { part: targetPart } : {}),
       });
-      await reloadAll();
-      setToast(targetPart ? `Migrated binding to ${targetPart}` : "Reconciliation resolved");
+      const msg = targetPart
+        ? res?.warning
+          ? `Migrated binding to ${targetPart} (${res.warning})`
+          : `Migrated binding to ${targetPart}`
+        : "Reconciliation resolved";
+      await reloadAll(msg);
     } catch (err: any) {
       setToast(err.message || String(err));
     } finally {
@@ -198,10 +257,10 @@ export function SyncDrawer() {
   async function discardProposal(pid: string) {
     setBusy(true);
     try {
+      if (!(await ensureClean())) return;
       const rev = useStudio.getState().committed.revision;
       await send("discard_copyfit", { expected: rev, proposal: pid });
-      await reloadAll();
-      setToast("Copy-fit proposal withdrawn");
+      await reloadAll("Copy-fit proposal withdrawn");
     } catch (err: any) {
       setToast(err.message || String(err));
     } finally {
@@ -219,9 +278,40 @@ export function SyncDrawer() {
         action: "push",
         proposal: pid,
       });
-      await reloadAll();
       setCopyfitPreview(null);
-      setToast("Copy-fit pushed to Yarnomancy & reconciled");
+      await reloadAll("Copy-fit pushed to Yarnomancy & reconciled");
+    } catch (err: any) {
+      setToast(err.message || String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function recordSourceRequest() {
+    const body = reqBody.trim();
+    if (!body) return;
+    setBusy(true);
+    try {
+      if (!(await ensureClean())) return;
+      const rev = useStudio.getState().committed.revision;
+      const id = reqKind === "sequence" ? "" : docId || "";
+      const target =
+        reqKind === "sequence"
+          ? { orders: draft.orders, volumes: draft.volumes }
+          : reqKind === "artwork"
+            ? { ...(id ? { id } : {}), ...(selectedSlot ? { slot: selectedSlot } : {}) }
+            : id
+              ? { id }
+              : {};
+      await send("propose_source", {
+        expected: rev,
+        action: reqKind,
+        ...(id ? { id } : {}),
+        target,
+        body,
+      });
+      setReqBody("");
+      await reloadAll(`Recorded upstream ${reqKind} request`);
     } catch (err: any) {
       setToast(err.message || String(err));
     } finally {
@@ -232,10 +322,10 @@ export function SyncDrawer() {
   async function withdrawPending(pid: string) {
     setBusy(true);
     try {
+      if (!(await ensureClean())) return;
       const rev = useStudio.getState().committed.revision;
       await send("propose_source", { expected: rev, action: "withdraw", proposal: pid });
-      await reloadAll();
-      setToast("Withdrew pending source request");
+      await reloadAll("Withdrew pending source request");
     } catch (err: any) {
       setToast(err.message || String(err));
     } finally {
@@ -286,27 +376,29 @@ export function SyncDrawer() {
               <button
                 className="outline"
                 disabled={busy || !rebindEdition.trim()}
-                onClick={rebindWorkingEdition}
+                onClick={previewRebindWorkingEdition}
               >
-                Rebind
+                Preview Rebind
               </button>
             </div>
           )}
 
           {pullPreview && (
             <div className="impact-box">
-              <strong>
-                Pull preview · {pullPreview.changed?.length || 0} works changed ·{" "}
-                {pullPreview.findings?.length || 0} findings
-              </strong>
-              {pullPreview.impact && (
-                <small>
-                  Pages: {pullPreview.impact.before?.join("/")} → {pullPreview.impact.after?.join("/")}
-                </small>
-              )}
+              <PreviewSummary
+                title={
+                  pullPreview.action === "rebind"
+                    ? `Rebind preview (${pullPreview.edition})`
+                    : "Pull preview"
+                }
+                result={pullPreview.result}
+              />
               <div className="row">
-                <button className="primary" disabled={busy} onClick={acceptYarnPull}>
-                  <Check /> Accept Yarnomancy Snapshot
+                <button className="primary" disabled={busy} onClick={acceptYarnSync}>
+                  <Check />{" "}
+                  {pullPreview.action === "rebind"
+                    ? "Accept Rebind"
+                    : "Accept Yarnomancy Snapshot"}
                 </button>
                 <button className="outline" onClick={() => setPullPreview(null)}>
                   Cancel
@@ -317,10 +409,7 @@ export function SyncDrawer() {
 
           {pkgPreview && (
             <div className="impact-box">
-              <strong>
-                Package preview · {pkgPreview.result.changed?.length || 0} works changed ·{" "}
-                {pkgPreview.result.findings?.length || 0} findings
-              </strong>
+              <PreviewSummary title="Package preview" result={pkgPreview.result} />
               <div className="row">
                 <button className="primary" disabled={busy} onClick={acceptPackageRefresh}>
                   <Check /> Accept Package Refresh
@@ -359,7 +448,7 @@ export function SyncDrawer() {
                     <Check /> Resolve
                   </button>
                 </div>
-                <small>{item.message}</small>
+                <small>{item.reason || item.message || item.key}</small>
                 {Array.isArray(item.candidates) && item.candidates.length > 0 && (
                   <div className="row wrap-chips">
                     <small>Retarget overrides to:</small>
@@ -439,6 +528,54 @@ export function SyncDrawer() {
         {/* 4. Pending Upstream Source Requests */}
         <section className="sync-section">
           <small className="section-head">Pending Upstream Requests ({pendingSource.length})</small>
+          <div className="sync-card">
+            <div
+              className="row"
+              style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}
+            >
+              <Segmented
+                options={[
+                  { value: "note", label: "Note" },
+                  { value: "artwork", label: "Artwork" },
+                  { value: "sequence", label: "Sequence" },
+                ]}
+                value={reqKind}
+                onChange={setReqKind}
+              />
+              <small className="muted">
+                {reqKind === "sequence"
+                  ? "Scope: Publication"
+                  : docId
+                    ? `Work: ${book.docs?.[docId]?.title || docId}${
+                        reqKind === "artwork" && selectedSlot ? ` · ${selectedSlot}` : ""
+                      }`
+                    : "Scope: Publication"}
+              </small>
+            </div>
+            <textarea
+              className="inline-input"
+              rows={2}
+              style={{ width: "100%", resize: "vertical" }}
+              placeholder={
+                reqKind === "note"
+                  ? "Describe editorial note or passage query for Yarnomancy…"
+                  : reqKind === "artwork"
+                    ? "Describe artwork request or replacement for Yarnomancy…"
+                    : "Describe requested manuscript sequence change for Yarnomancy…"
+              }
+              value={reqBody}
+              onChange={(e) => setReqBody(e.target.value)}
+            />
+            <div className="row">
+              <button
+                className="outline"
+                disabled={busy || !reqBody.trim()}
+                onClick={recordSourceRequest}
+              >
+                Record request
+              </button>
+            </div>
+          </div>
           {pendingSource.length === 0 ? (
             <p className="empty">No pending note, artwork, or sequence requests.</p>
           ) : (

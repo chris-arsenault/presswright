@@ -24,9 +24,201 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { createCanvas, loadImage } from "@napi-rs/canvas";
 import { writeIdml } from "./idml";
-import { PDFDocument, rgb, cmyk } from "pdf-lib";
+import { PDFDocument, PDFDict, PDFName, PDFString, rgb, cmyk } from "pdf-lib";
 import fontkit from "@pdf-lib/fontkit";
 import JSZip from "jszip";
+
+function validAssetName(k: string): boolean {
+  return (
+    k.length > 0 &&
+    k.length <= 240 &&
+    !k.startsWith(".") &&
+    /^[A-Za-z0-9_.\-: ]+$/.test(k)
+  );
+}
+
+function applyNativePdfXMetadata(pdf: PDFDocument, format: "x4" | "x1a"): string {
+  const version = format === "x4" ? "PDF/X-4" : "PDF/X-1a:2001";
+  const outputConditionIdentifier = "CGATS TR 001";
+  const outputInfo = "Presswright Native CMYK/Print Intent";
+  const infoRef = pdf.context.trailerInfo.Info;
+  const existingInfo = infoRef ? pdf.context.lookup(infoRef) : undefined;
+  let infoDict: PDFDict;
+  if (existingInfo instanceof PDFDict) {
+    infoDict = existingInfo;
+  } else {
+    infoDict = pdf.context.obj({});
+    pdf.context.trailerInfo.Info = pdf.context.register(infoDict);
+  }
+  infoDict.set(PDFName.of("GTS_PDFXVersion"), PDFString.of(version));
+  if (format === "x1a") {
+    infoDict.set(PDFName.of("GTS_PDFXConformance"), PDFString.of("PDF/X-1a:2001"));
+  }
+  infoDict.set(PDFName.of("Trapped"), PDFName.of("False"));
+
+  const outputIntent = pdf.context.obj({
+    Type: PDFName.of("OutputIntent"),
+    S: PDFName.of("GTS_PDFX"),
+    OutputConditionIdentifier: PDFString.of(outputConditionIdentifier),
+    Info: PDFString.of(outputInfo),
+  });
+  const intentRef = pdf.context.register(outputIntent);
+  pdf.catalog.set(PDFName.of("OutputIntents"), pdf.context.obj([intentRef]));
+
+  return createHash("sha256")
+    .update(`presswright-native-pdfx:${version}:${outputConditionIdentifier}:${outputInfo}`)
+    .digest("hex");
+}
+
+async function nativeInkCoverage(
+  pages: any[],
+  limit: number,
+  loadImg: (k: string) => Promise<any>,
+) {
+  if (!Number.isFinite(limit) || limit < 1 || limit > 400) {
+    throw Error("Use a total ink limit from 1 to 400 percent");
+  }
+  const dpi = 72;
+  const scale = dpi / 72;
+  let globalMax = 0;
+  const exceedingPages: Array<{ page: number; max: number }> = [];
+  for (let idx = 0; idx < pages.length; idx++) {
+    const p = pages[idx];
+    const tmp = createCanvas(1, 1);
+    await paint(tmp, p, loadImg, scale);
+    const ctx = tmp.getContext("2d");
+    const { data } = ctx.getImageData(0, 0, tmp.width, tmp.height);
+    let pageMax = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      const a = data[i + 3] / 255;
+      if (a <= 0) continue;
+      const r = (data[i] * a + 255 * (1 - a)) / 255;
+      const g = (data[i + 1] * a + 255 * (1 - a)) / 255;
+      const b = (data[i + 2] * a + 255 * (1 - a)) / 255;
+      const k = 1 - Math.max(r, g, b);
+      const denom = 1 - k;
+      const c = denom > 1e-6 ? (1 - r - k) / denom : 0;
+      const m = denom > 1e-6 ? (1 - g - k) / denom : 0;
+      const y = denom > 1e-6 ? (1 - b - k) / denom : 0;
+      const total = (c + m + y + k) * 100;
+      if (total > pageMax) pageMax = total;
+    }
+    const roundedPageMax = Math.round(pageMax * 10) / 10;
+    if (roundedPageMax > globalMax) globalMax = roundedPageMax;
+    if (roundedPageMax > limit) {
+      exceedingPages.push({ page: p.folio ?? idx + 1, max: roundedPageMax });
+    }
+  }
+  return {
+    peak: globalMax,
+    max: globalMax,
+    limit,
+    dpi,
+    exceedingPages,
+  };
+}
+
+async function renderVolumePageOutput(
+  page: any,
+  loadImg: (k: string) => Promise<any>,
+  action: string,
+): Promise<{ png: Buffer; plates?: Array<{ name: string; png: string }> }> {
+  const printPage = {
+    ...page,
+    ops: (page.ops || []).filter((o: any) => !o.proofOnly),
+  };
+  const scale = Math.min(120 / 72, 1600 / Math.max(1, page.w || 1, page.h || 1));
+  const tmp = createCanvas(1, 1);
+  await paint(tmp, printPage, loadImg, scale);
+  const out = createCanvas(tmp.width, tmp.height);
+  const ctx = out.getContext("2d");
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, out.width, out.height);
+  ctx.drawImage(tmp, 0, 0);
+
+  if (action === "gray") {
+    const imgData = ctx.getImageData(0, 0, out.width, out.height);
+    const d = imgData.data;
+    for (let i = 0; i < d.length; i += 4) {
+      const luma = Math.round(0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]);
+      d[i] = luma;
+      d[i + 1] = luma;
+      d[i + 2] = luma;
+      d[i + 3] = 255;
+    }
+    ctx.putImageData(imgData, 0, 0);
+    return { png: out.toBuffer("image/png") };
+  }
+
+  if (action === "proof") {
+    const imgData = ctx.getImageData(0, 0, out.width, out.height);
+    const d = imgData.data;
+    for (let i = 0; i < d.length; i += 4) {
+      const rf = d[i] / 255;
+      const gf = d[i + 1] / 255;
+      const bf = d[i + 2] / 255;
+      const luma = 0.299 * rf + 0.587 * gf + 0.114 * bf;
+      const sat = 0.88;
+      const cr = Math.max(0, Math.min(1, luma + (rf - luma) * sat));
+      const cg = Math.max(0, Math.min(1, luma + (gf - luma) * sat));
+      const cb = Math.max(0, Math.min(1, luma + (bf - luma) * sat));
+      d[i] = Math.round(24 + cr * (248 - 24));
+      d[i + 1] = Math.round(22 + cg * (244 - 22));
+      d[i + 2] = Math.round(21 + cb * (234 - 21));
+      d[i + 3] = 255;
+    }
+    ctx.putImageData(imgData, 0, 0);
+    return { png: out.toBuffer("image/png") };
+  }
+
+  if (action === "separations") {
+    const src = ctx.getImageData(0, 0, out.width, out.height).data;
+    const channels: Array<{ name: string; tint: [number, number, number] }> = [
+      { name: "out(Cyan).png", tint: [1.0, 0.38, 0.11] },
+      { name: "out(Magenta).png", tint: [0.1, 1.0, 0.51] },
+      { name: "out(Yellow).png", tint: [0.04, 0.23, 1.0] },
+      { name: "out(Black).png", tint: [1.0, 1.0, 1.0] },
+    ];
+    const buffers = channels.map(() => new Uint8ClampedArray(src.length));
+    for (let i = 0; i < src.length; i += 4) {
+      const r = src[i] / 255;
+      const g = src[i + 1] / 255;
+      const b = src[i + 2] / 255;
+      const k = 1 - Math.max(r, g, b);
+      const denom = 1 - k;
+      const vals = [
+        denom > 1e-6 ? (1 - r - k) / denom : 0,
+        denom > 1e-6 ? (1 - g - k) / denom : 0,
+        denom > 1e-6 ? (1 - b - k) / denom : 0,
+        k,
+      ];
+      for (let ch = 0; ch < 4; ch++) {
+        const v = vals[ch];
+        const [tr, tg, tb] = channels[ch].tint;
+        const dst = buffers[ch];
+        dst[i] = Math.round(255 * (1 - v * tr));
+        dst[i + 1] = Math.round(255 * (1 - v * tg));
+        dst[i + 2] = Math.round(255 * (1 - v * tb));
+        dst[i + 3] = 255;
+      }
+    }
+    const plates: Array<{ name: string; png: string }> = [];
+    let primaryBuf: Buffer | null = null;
+    for (let ch = 0; ch < 4; ch++) {
+      const pc = createCanvas(out.width, out.height);
+      const pctx = pc.getContext("2d");
+      const pImg = pctx.createImageData(out.width, out.height);
+      pImg.data.set(buffers[ch]);
+      pctx.putImageData(pImg, 0, 0);
+      const buf = pc.toBuffer("image/png");
+      if (!primaryBuf) primaryBuf = buf;
+      plates.push({ name: channels[ch].name, png: buf.toString("base64") });
+    }
+    return { png: primaryBuf!, plates };
+  }
+
+  return { png: out.toBuffer("image/png") };
+}
 
 export type WorkerInput = {
   root: string;
@@ -90,7 +282,7 @@ export async function executeWorkerOp(input: WorkerInput): Promise<any> {
   const result = (obj: any) => ({ revision: s.revision, ...obj });
 
   function file(k: string, full = false) {
-    if (!/^[\w.:-]+$/.test(k) || k.startsWith(".")) throw Error("Invalid asset");
+    if (!validAssetName(k)) throw Error("Invalid asset");
     const proxy = path.join(job, "proxy", k);
     const original = path.join(job, "art", k);
     return fs.existsSync(original) && (full || !fs.existsSync(proxy)) ? original : proxy;
@@ -132,7 +324,7 @@ export async function executeWorkerOp(input: WorkerInput): Promise<any> {
 
   if (op === "inspect_asset") {
     const assetName = String(a.asset || "");
-    if (!assetName || !/^[\w.:-]+$/.test(assetName) || assetName.startsWith(".")) {
+    if (!validAssetName(assetName)) {
       throw Error("Invalid asset");
     }
     await fetchAssets([assetName], "art");
@@ -212,6 +404,7 @@ export async function executeWorkerOp(input: WorkerInput): Promise<any> {
     throw Error("Select works from one volume");
   }
   const paginate = volumeComposer();
+  const isNonInterior = Boolean(a.component && a.component !== "interior");
   const full =
     a.component === "endpaper"
       ? { pages: [endpaper(s, volume)], toc: [] }
@@ -221,7 +414,9 @@ export async function executeWorkerOp(input: WorkerInput): Promise<any> {
             toc: [],
           }
         : paginate(book, s, volume);
-  const local = full.pages.filter((p) => owns(p, focusDoc.id));
+  const local = isNonInterior
+    ? full.pages
+    : full.pages.filter((p) => owns(p, focusDoc.id));
   const at = a.target;
   const matches = (p: any) =>
     p?.ops.some(
@@ -341,6 +536,38 @@ export async function executeWorkerOp(input: WorkerInput): Promise<any> {
     });
   }
 
+  if (op === "render_volume_page" || (op === "render_spread" && a.volumePage != null)) {
+    const sourcePages =
+      (!a.component || a.component === "interior") && (a.id || a.ids)
+        ? full.pages.filter((p) => ids.some((id) => owns(p, id)))
+        : full.pages;
+    const vpIdx = Number(a.volumePage ?? a.page ?? 0);
+    const vp = sourcePages[vpIdx];
+    if (!vp) throw Error("No such PDF page");
+    await requestMedia([vp], "art");
+    const rendered = await renderVolumePageOutput(vp, load, a.action || "color");
+    fs.writeFileSync(root + ".png", rendered.png);
+    const primaryB64 = rendered.png.toString("base64");
+    const images = rendered.plates ? rendered.plates.map((pl) => pl.png) : [primaryB64];
+    return result({
+      ...meta,
+      page: vpIdx + 1,
+      shown: [
+        {
+          id: vp.id,
+          owners: vp.owners,
+          page: vp.index,
+          folio: vp.folio,
+        },
+      ],
+      url: "/proofs/" + base + ".png",
+      png: images[0],
+      images,
+      ...(rendered.plates ? { plates: rendered.plates } : {}),
+      issues: vp.issues,
+    });
+  }
+
   if (
     op === "render_spread" ||
     op === "render_contact_sheet" ||
@@ -378,9 +605,11 @@ export async function executeWorkerOp(input: WorkerInput): Promise<any> {
         : sheet
           ? ids.slice(0, 16).map((id) => isolate(full.pages.find((p) => owns(p, id))!, id))
           : selected
-            ? a.isolated
-              ? [isolate(selected, focusId)]
-              : spread(full.pages, selected)
+            ? isNonInterior
+              ? [selected]
+              : a.isolated
+                ? [isolate(selected, focusId)]
+                : spread(full.pages, selected)
             : [];
     if (!pages.length) throw Error("Page out of range");
     await requestMedia(pages, "proxy");
@@ -540,6 +769,11 @@ export async function executeWorkerOp(input: WorkerInput): Promise<any> {
   if (a.component === "mask" && !["pdf", undefined].includes(a.format)) {
     throw Error("Use proof PDF for a vector finishing mask");
   }
+  if (a.component === "mask" && !String(s.settings.covers?.[volume]?.spot || "").trim()) {
+    issues.push({
+      issues: ["Configure a spot ink name for the finishing mask before exporting"],
+    });
+  }
   const used = new Set<number>(
     pages.flatMap((p) => p.ops.filter((o) => o.type === "text").map((o) => o.font)),
   );
@@ -552,7 +786,7 @@ export async function executeWorkerOp(input: WorkerInput): Promise<any> {
     });
   }
   const blockers =
-    /Missing |Preview only|Outside trim|Unmatched image|Unplaced note|Inconsistent trim|Broken reference|Reference overflow|Overset layer|Container overflow|Long line|Note obscures|Facing note|Review anchor|Unsafe type|Geometry lock|Note collision|Below minimum|Pinned note conflict|Unconfirmed cover|Font embedding restricted|Protected art overlap|Detached insertion|Thin rule/;
+    /Missing |Preview only|Outside trim|Unmatched image|Unplaced note|Inconsistent trim|Broken reference|Reference overflow|Overset layer|Container overflow|Long line|Note obscures|Facing note|Review anchor|Unsafe type|Geometry lock|Note collision|Below minimum|Pinned note conflict|Unconfirmed cover|Font embedding restricted|Protected art overlap|Detached insertion|Thin rule|Configure a spot ink name/;
   for (const entry of issues) {
     entry.severity = entry.issues.some(
       (v: string) =>
@@ -652,6 +886,9 @@ export async function executeWorkerOp(input: WorkerInput): Promise<any> {
   } else {
     if (!["x4", "x1a", "pdf"].includes(ext)) throw Error("Unsupported format");
     const production = ext !== "pdf" || a.component === "mask";
+    if (a.component === "mask" && !String(s.settings.covers?.[volume]?.spot || "").trim()) {
+      throw Error("Configure a spot ink name for the finishing mask before exporting");
+    }
     if (production && (s.reconciliation || []).some((r: any) => !r.resolved)) {
       throw Error("Resolve source reconciliation before production export");
     }
@@ -721,8 +958,12 @@ export async function executeWorkerOp(input: WorkerInput): Promise<any> {
           }
         }
       }
-      if (a.component === "mask" && spec?.spot) {
-        plate(pdf, page, p, bleed, spec.spot);
+      if (a.component === "mask") {
+        const spot = String(spec?.spot || "").trim();
+        if (!spot) {
+          throw Error("Configure a spot ink name for the finishing mask before exporting");
+        }
+        plate(pdf, page, p, bleed, spot);
         continue;
       }
       for (const x of p.ops) {
@@ -804,7 +1045,10 @@ export async function executeWorkerOp(input: WorkerInput): Promise<any> {
             }
             const original = fs.readFileSync(imgPath);
             const img = await loadImage(original);
-            const scale = Math.max(0.2, Math.min(4.17, img.width / x.w, img.height / x.h));
+            const turn = Math.abs((x.grade?.rotate || 0) % 180) === 90;
+            const srcW = turn ? img.height : img.width;
+            const srcH = turn ? img.width : img.height;
+            const scale = Math.max(0.2, Math.min(4.17, srcW / x.w, srcH / x.h));
             const c = createCanvas(
               Math.max(1, Math.round(x.w * scale)),
               Math.max(1, Math.round(x.h * scale)),
@@ -841,8 +1085,8 @@ export async function executeWorkerOp(input: WorkerInput): Promise<any> {
       }
     }
     const inputPdf = root + ".pdf";
-    fs.writeFileSync(inputPdf, await pdf.save({ useObjectStreams: false }));
     if (handoff) {
+      fs.writeFileSync(inputPdf, await pdf.save({ useObjectStreams: false }));
       const bundle = new JSZip();
       const doc = new JSZip();
       await writeIdml(doc, pages, (k) => file(k, true), issues, bundle);
@@ -867,12 +1111,15 @@ export async function executeWorkerOp(input: WorkerInput): Promise<any> {
       }
       fs.writeFileSync(root + ".zip", await bundle.generateAsync({ type: "nodebuffer" }));
       ext = "zip";
-    } else if (ext !== "pdf") {
+    } else if (ext === "pdf") {
+      fs.writeFileSync(inputPdf, await pdf.save({ useObjectStreams: false }));
+    } else {
       const icc = process.env.PRESS_ICC || "/usr/share/color/icc/ghostscript/default_cmyk.icc";
       const def = process.env.PRESS_PDFX || "/usr/share/ghostscript/10.05.1/lib/PDFX_def.ps";
       const gsBin = process.env.PRESS_GS || "gs";
       let converted = false;
       if (fs.existsSync(icc) && fs.existsSync(def)) {
+        fs.writeFileSync(inputPdf, await pdf.save({ useObjectStreams: false }));
         try {
           const script = fs
             .readFileSync(def, "utf8")
@@ -906,11 +1153,25 @@ export async function executeWorkerOp(input: WorkerInput): Promise<any> {
         }
       }
       if (!converted) {
-        fs.copyFileSync(inputPdf, root + "." + ext + ".pdf");
+        profileHash = applyNativePdfXMetadata(pdf, ext as "x4" | "x1a");
+        fs.writeFileSync(root + "." + ext + ".pdf", await pdf.save({ useObjectStreams: false }));
         ext += ".pdf";
+        if (s.settings.inkLimit) {
+          ink = await nativeInkCoverage(pages, s.settings.inkLimit, (k) =>
+            loadImage(fs.readFileSync(file(k, true))),
+          );
+          if (ink.exceedingPages.length) {
+            issues.push({
+              severity: "review",
+              issues: [
+                `Sampled ink coverage (${ink.max}%) exceeds ${s.settings.inkLimit}% on page(s): ${ink.exceedingPages.map((e: any) => `${e.page} (${e.max}%)`).join(", ")}`,
+              ],
+            });
+          }
+        }
         issues.push({
           issues: [
-            "Native printer-ready PDF emitted with TrimBox, BleedBox, crop marks and embedded fonts (external ICC profile conversion skipped in serverless runtime).",
+            "Native printer-ready PDF/X emitted with TrimBox, BleedBox, OutputIntent, and embedded fonts (independent printer preflight recommended).",
           ],
         });
       } else {

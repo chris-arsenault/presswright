@@ -127,6 +127,10 @@ export interface StudioStore {
   context: boolean;
   single: boolean;
   sandbox: boolean;
+  sandboxBaseline: any | null;
+  sandboxPreUndo: any[];
+  sandboxPreRedo: any[];
+  fontReloadTick: number;
   leftOpen: boolean;
   rightOpen: boolean;
   jumpOpen: boolean;
@@ -145,6 +149,8 @@ export interface StudioStore {
     vol: number;
     pageIdx: number;
     zoom: number;
+    context: boolean;
+    scrollTop: number;
     target: any;
   } | null;
 
@@ -166,6 +172,9 @@ export interface StudioStore {
   toggleContext: (folio?: number) => void;
   toggleSingle: () => void;
   toggleSandbox: () => void;
+  applySandbox: () => void;
+  discardSandbox: () => void;
+  triggerFontReload: () => void;
   toggleLeft: () => void;
   toggleRight: () => void;
   setJumpOpen: (open: boolean) => void;
@@ -176,7 +185,7 @@ export interface StudioStore {
   clearBatch: () => void;
   recordAssetDimensions: (asset: string, width: number, height: number) => void;
 
-  openDoc: (id: string, pageIdx?: number) => void;
+  openDoc: (id: string, pageIdx?: number, keepContext?: boolean) => void;
   jumpToDiagnostic: (id: string, pageIdx?: number, target?: any) => void;
   returnFromDiagnostic: () => void;
   setVol: (vol: number) => void;
@@ -204,6 +213,23 @@ export interface StudioStore {
   commit: (label?: string) => Promise<boolean>;
 }
 
+function restoreFromSandbox(s: StudioStore) {
+  if (!s.sandbox) return {};
+  const restored = s.sandboxBaseline ? structuredClone(s.sandboxBaseline) : s.draft;
+  const isDirty =
+    s.committed && restored ? Object.keys(diffState(s.committed, restored)).length > 0 : false;
+  return {
+    draft: restored,
+    dirty: isDirty,
+    sandbox: false,
+    sandboxBaseline: null,
+    sandboxPreUndo: [],
+    sandboxPreRedo: [],
+    localUndo: s.sandboxPreUndo,
+    localRedo: s.sandboxPreRedo,
+  };
+}
+
 export const useStudio = create<StudioStore>((set, get) => ({
   book: null,
   committed: null,
@@ -224,6 +250,10 @@ export const useStudio = create<StudioStore>((set, get) => ({
   context: false,
   single: false,
   sandbox: false,
+  sandboxBaseline: null,
+  sandboxPreUndo: [],
+  sandboxPreRedo: [],
+  fontReloadTick: 0,
   leftOpen: typeof window !== "undefined" ? window.innerWidth > 960 : true,
   rightOpen: typeof window !== "undefined" ? window.innerWidth > 760 : true,
   jumpOpen: false,
@@ -257,6 +287,10 @@ export const useStudio = create<StudioStore>((set, get) => ({
       dirty: false,
       localUndo: [],
       localRedo: [],
+      sandbox: false,
+      sandboxBaseline: null,
+      sandboxPreUndo: [],
+      sandboxPreRedo: [],
     });
   },
 
@@ -268,10 +302,21 @@ export const useStudio = create<StudioStore>((set, get) => ({
         ...(book ? { book } : {}),
         committed: nextCommitted,
         draft: structuredClone(state),
+        localUndo: [],
+        localRedo: [],
+        ...(cur.sandbox
+          ? {
+              sandboxBaseline: structuredClone(state),
+              sandboxPreUndo: [],
+              sandboxPreRedo: [],
+            }
+          : {}),
       });
       return;
     }
     const nextDraft = structuredClone(cur.draft);
+    const nextSandboxBaseline =
+      cur.sandbox && cur.sandboxBaseline ? structuredClone(cur.sandboxBaseline) : cur.sandboxBaseline;
     for (const k of [
       "threads",
       "proposals",
@@ -285,12 +330,16 @@ export const useStudio = create<StudioStore>((set, get) => ({
       "redo",
       "fonts",
     ]) {
-      if (k in nextCommitted) nextDraft[k] = structuredClone(nextCommitted[k]);
+      if (k in nextCommitted) {
+        nextDraft[k] = structuredClone(nextCommitted[k]);
+        if (nextSandboxBaseline) nextSandboxBaseline[k] = structuredClone(nextCommitted[k]);
+      }
     }
     set({
       ...(book ? { book } : {}),
       committed: nextCommitted,
       draft: nextDraft,
+      ...(cur.sandbox ? { sandboxBaseline: nextSandboxBaseline } : {}),
     });
   },
 
@@ -306,7 +355,60 @@ export const useStudio = create<StudioStore>((set, get) => ({
       pageIdx: !s.context && folio && folio > 0 ? folio - 1 : 0,
     })),
   toggleSingle: () => set((s) => ({ single: !s.single })),
-  toggleSandbox: () => set((s) => ({ sandbox: !s.sandbox })),
+  toggleSandbox: () =>
+    set((s) => {
+      if (!s.sandbox) {
+        return {
+          sandbox: true,
+          sandboxBaseline: s.draft ? structuredClone(s.draft) : null,
+          sandboxPreUndo: s.localUndo,
+          sandboxPreRedo: s.localRedo,
+          localUndo: [],
+          localRedo: [],
+        };
+      }
+      const hadSandboxChanges = Boolean(
+        s.sandboxBaseline && s.draft && !deepEqual(s.sandboxBaseline, s.draft),
+      );
+      return {
+        ...restoreFromSandbox(s),
+        cropMode: false,
+        toast: hadSandboxChanges ? "Exited sandbox (discarded unapplied edits)" : "Exited sandbox",
+      };
+    }),
+  applySandbox: () =>
+    set((s) => {
+      if (!s.sandbox) return s;
+      const changed = Boolean(
+        s.sandboxBaseline && s.draft && !deepEqual(s.sandboxBaseline, s.draft),
+      );
+      const nextUndo = changed
+        ? [...s.sandboxPreUndo, structuredClone(s.sandboxBaseline)].slice(-MAX_LOCAL_UNDO)
+        : s.sandboxPreUndo;
+      const nextRedo = changed ? [] : s.sandboxPreRedo;
+      const isDirty =
+        s.committed && s.draft ? Object.keys(diffState(s.committed, s.draft)).length > 0 : s.dirty;
+      return {
+        sandbox: false,
+        sandboxBaseline: null,
+        sandboxPreUndo: [],
+        sandboxPreRedo: [],
+        localUndo: nextUndo,
+        localRedo: nextRedo,
+        dirty: isDirty,
+        toast: changed ? "Applied sandbox edits to draft" : "Exited sandbox",
+      };
+    }),
+  discardSandbox: () =>
+    set((s) => {
+      if (!s.sandbox) return s;
+      return {
+        ...restoreFromSandbox(s),
+        cropMode: false,
+        toast: "Discarded sandbox edits",
+      };
+    }),
+  triggerFontReload: () => set((s) => ({ fontReloadTick: s.fontReloadTick + 1 })),
   toggleLeft: () => set((s) => ({ leftOpen: !s.leftOpen })),
   toggleRight: () => set((s) => ({ rightOpen: !s.rightOpen })),
   setJumpOpen: (jumpOpen) => set({ jumpOpen }),
@@ -332,18 +434,26 @@ export const useStudio = create<StudioStore>((set, get) => ({
       return { assetDimensions: { ...s.assetDimensions, [asset]: { width, height } } };
     }),
 
-  openDoc: (id, pageIdx = 0) => {
+  openDoc: (id, pageIdx = 0, keepContext = false) => {
     const s = get();
     if (!s.book?.docs?.[id]) {
       set({ toast: "Work not present in current source" });
       return;
     }
-    const destVol = s.draft.orders.findIndex((o: string[]) => o.includes(id));
+    const restored = restoreFromSandbox(s);
+    const activeDraft = (restored as any).draft ?? s.draft;
+    const destVol = activeDraft.orders.findIndex((o: string[]) => o.includes(id));
     set({
+      ...restored,
       docId: id,
       vol: destVol >= 0 ? destVol : s.vol,
       pageIdx: Math.max(0, pageIdx),
       view: "Proof",
+      context: keepContext ? s.context : false,
+      sandbox: false,
+      sandboxBaseline: null,
+      sandboxPreUndo: [],
+      sandboxPreRedo: [],
       target: null,
       selectedSlot: "lead",
       auditionAsset: "",
@@ -355,24 +465,35 @@ export const useStudio = create<StudioStore>((set, get) => ({
 
   jumpToDiagnostic: (id, pageIdx = 0, target = null) => {
     const s = get();
+    const scrollTop =
+      typeof document !== "undefined" ? document.querySelector(".desk")?.scrollTop || 0 : 0;
     const snapshot = s.savedView || {
       view: s.view,
       docId: s.docId,
       vol: s.vol,
       pageIdx: s.pageIdx,
       zoom: s.zoom,
+      context: s.context,
+      scrollTop,
       target: s.target,
     };
+    const restored = restoreFromSandbox(s);
+    const activeDraft = (restored as any).draft ?? s.draft;
     const destVol = id
-      ? s.draft.orders.findIndex((o: string[]) => o.includes(id))
+      ? activeDraft.orders.findIndex((o: string[]) => o.includes(id))
       : s.vol;
     set({
+      ...restored,
       savedView: snapshot,
       ...(id && s.book?.docs?.[id] ? { docId: id } : {}),
       vol: destVol >= 0 ? destVol : s.vol,
       pageIdx: Math.max(0, pageIdx),
       view: "Proof",
       context: !id,
+      sandbox: false,
+      sandboxBaseline: null,
+      sandboxPreUndo: [],
+      sandboxPreRedo: [],
       target,
       cropMode: false,
       pinDraft: null,
@@ -382,18 +503,28 @@ export const useStudio = create<StudioStore>((set, get) => ({
   returnFromDiagnostic: () => {
     const s = get();
     if (!s.savedView) return;
+    const { scrollTop, ...rest } = s.savedView;
     set({
-      ...s.savedView,
+      ...rest,
       savedView: null,
       cropMode: false,
       pinDraft: null,
     });
+    if (typeof requestAnimationFrame === "function" && typeof document !== "undefined") {
+      requestAnimationFrame(() => {
+        const desk = document.querySelector(".desk");
+        if (desk) desk.scrollTop = scrollTop;
+      });
+    }
   },
 
   setVol: (vol) => {
     const s = get();
-    const first = s.draft?.orders?.[vol]?.[0];
+    const restored = restoreFromSandbox(s);
+    const activeDraft = (restored as any).draft ?? s.draft;
+    const first = activeDraft?.orders?.[vol]?.[0];
     set({
+      ...restored,
       vol,
       ...(first ? { docId: first } : {}),
       pageIdx: 0,
@@ -422,6 +553,10 @@ export const useStudio = create<StudioStore>((set, get) => ({
       dirty: false,
       localUndo: [],
       localRedo: [],
+      sandbox: false,
+      sandboxBaseline: null,
+      sandboxPreUndo: [],
+      sandboxPreRedo: [],
     }),
 
   snapshotUndo: () => {
@@ -516,6 +651,10 @@ export const useStudio = create<StudioStore>((set, get) => ({
       localUndo: [],
       localRedo: [],
       dirty: false,
+      sandbox: false,
+      sandboxBaseline: null,
+      sandboxPreUndo: [],
+      sandboxPreRedo: [],
       cropMode: false,
       toast: "Discarded uncommitted edits",
     });
@@ -523,6 +662,12 @@ export const useStudio = create<StudioStore>((set, get) => ({
 
   commit: async (label) => {
     const s = get();
+    if (s.sandbox) {
+      set({
+        toast: "Sandbox is active — click Apply to work or Discard sandbox before saving.",
+      });
+      return false;
+    }
     if (!s.dirty || s.saving) return true;
     const diff = diffState(s.committed, s.draft);
     if (!Object.keys(diff).length) {
@@ -550,6 +695,10 @@ export const useStudio = create<StudioStore>((set, get) => ({
         dirty: false,
         localUndo: [],
         localRedo: [],
+        sandbox: false,
+        sandboxBaseline: null,
+        sandboxPreUndo: [],
+        sandboxPreRedo: [],
         saving: false,
         toast: `Saved · r${fresh.revision}`,
       });

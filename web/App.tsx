@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   AlertTriangle,
@@ -10,6 +10,7 @@ import {
   Columns2,
   Feather,
   FileText,
+  FileType,
   FlaskConical,
   GitCompare,
   History,
@@ -39,7 +40,7 @@ import "./style.css";
 import { init, names, style } from "./engine";
 import { spread } from "./volume";
 import { computeEffectivePpi, type DiagnosticItem } from "./preflight";
-import { api, getPublicationId, mediaUrl } from "./api";
+import { api, getPublicationId, mediaUrl, send } from "./api";
 import { config, connect, request, signIn, signOut } from "./session";
 import { useStudio, type LeftTab, type ProofMode, type RailTab, type ViewMode } from "./store";
 import { SpreadLeaf } from "./studio/CanvasStage";
@@ -58,6 +59,28 @@ const worker = new Worker(new URL("./layout.worker.ts", import.meta.url), {
   type: "module",
 });
 
+function collectCustomFonts(book: any, state: any): string[] {
+  return Array.from(new Set<string>([...(book?.fonts || []), ...(state?.fonts || [])]));
+}
+
+async function loadStudioFonts(book: any, state: any): Promise<string[]> {
+  const customFonts = collectCustomFonts(book, state);
+  const fontUrls = [
+    ...names.map((n) => "/" + n),
+    ...customFonts.map((n) => mediaUrl(n, "font")),
+  ];
+  const bytes = await Promise.all(
+    fontUrls.map(async (u) => {
+      const res = await (u.startsWith("/media/") ? request(u) : fetch(u));
+      if (!res.ok) throw Error(`Missing font ${u}`);
+      return res.arrayBuffer();
+    }),
+  );
+  init(bytes);
+  worker.postMessage({ fonts: bytes });
+  return customFonts;
+}
+
 function findLayerById(layers: any[] | undefined, id: string): any {
   for (const l of layers || []) {
     if (l.id === id) return l;
@@ -70,6 +93,7 @@ function findLayerById(layers: any[] | undefined, id: string): any {
 function StudioApp() {
   const {
     book,
+    committed,
     draft,
     branch,
     dirty,
@@ -85,6 +109,7 @@ function StudioApp() {
     context,
     single,
     sandbox,
+    fontReloadTick,
     leftOpen,
     rightOpen,
     syncOpen,
@@ -108,6 +133,8 @@ function StudioApp() {
     toggleContext,
     toggleSingle,
     toggleSandbox,
+    applySandbox,
+    discardSandbox,
     toggleLeft,
     toggleRight,
     setJumpOpen,
@@ -119,10 +146,13 @@ function StudioApp() {
     returnFromDiagnostic,
     setVol,
     setPageIdx,
+    setAuditionAsset,
     setCropMode,
     setPinDraft,
     setTarget,
     setLayerPath,
+    patchDoc,
+    syncFromServer,
     undoLocal,
     redoLocal,
     discard,
@@ -143,8 +173,64 @@ function StudioApp() {
   } | null>(null);
   const [totalPages, setTotalPages] = useState(0);
   const [composing, setComposing] = useState(false);
+  const [fontsReadyTick, setFontsReadyTick] = useState(0);
+  const [historyBusy, setHistoryBusy] = useState(false);
+  const [uploadedAssets, setUploadedAssets] = useState<
+    Array<{ id: string; variant: string; mime?: string }>
+  >([]);
+  const [assetsLoading, setAssetsLoading] = useState(false);
   const sentBookRef = useRef<any>(null);
+  const loadedFontsKeyRef = useRef<string | null>(null);
   const seqRef = useRef(0);
+
+  // Hot-reload deduplicated custom fonts when uploaded/registered or synced from server.
+  const customFontsKey = useMemo(
+    () => JSON.stringify(collectCustomFonts(book, draft)),
+    [book, draft],
+  );
+  const draftFontsCount = draft?.fonts?.length || 0;
+
+  useEffect(() => {
+    if (!book || !draft) return;
+    const sig = `${fontReloadTick}:${draftFontsCount}:${customFontsKey}`;
+    if (loadedFontsKeyRef.current === null) {
+      loadedFontsKeyRef.current = sig;
+      return;
+    }
+    if (loadedFontsKeyRef.current === sig) return;
+    loadedFontsKeyRef.current = sig;
+    let cancelled = false;
+    loadStudioFonts(book, draft)
+      .then(() => {
+        if (!cancelled) setFontsReadyTick((n) => n + 1);
+      })
+      .catch((err: any) => {
+        if (!cancelled) setToast(err.message || String(err));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [book, draft, fontReloadTick, draftFontsCount, customFontsKey, setToast]);
+
+  // Fetch uploaded asset inventory whenever the Assets tab is active.
+  useEffect(() => {
+    if (leftTab !== "Assets" || !book) return;
+    let cancelled = false;
+    setAssetsLoading(true);
+    send("list_assets")
+      .then((rows) => {
+        if (!cancelled && Array.isArray(rows)) setUploadedAssets(rows);
+      })
+      .catch((err: any) => {
+        if (!cancelled) setToast(err.message || String(err));
+      })
+      .finally(() => {
+        if (!cancelled) setAssetsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [leftTab, book, fontReloadTick, draft?.revision, setToast]);
 
   // Build ephemeral audition overlay without mutating draft or touching DB.
   const composedState = useMemo(() => {
@@ -191,6 +277,7 @@ function StudioApp() {
       id: docId,
       context,
       sandbox,
+      includeFacing: !single,
       tiles: view === "Pages",
       offset: tileOffset,
       limit: 48,
@@ -201,7 +288,20 @@ function StudioApp() {
       sentBookRef.current = book;
     }
     worker.postMessage(msg);
-  }, [book, composedState, vol, docId, context, sandbox, view, tileOffset, assetDimensions, setToast]);
+  }, [
+    book,
+    composedState,
+    vol,
+    docId,
+    context,
+    sandbox,
+    single,
+    view,
+    tileOffset,
+    assetDimensions,
+    fontsReadyTick,
+    setToast,
+  ]);
 
   // Reset contact sheet offset when switching volume.
   useEffect(() => {
@@ -217,8 +317,132 @@ function StudioApp() {
 
   const activePages = context && !sandbox ? physical : pages;
   const maxPageIdx = Math.max(0, activePages.length - 1);
-  const clampedIdx = Math.min(pageIdx, maxPageIdx);
-  const current = activePages[clampedIdx];
+  const leadingOffset =
+    !context &&
+    !sandbox &&
+    activePages.length > 1 &&
+    (activePages[0]?.facingNeighbor ||
+      (activePages[0]?.owners?.[docId] === undefined &&
+        activePages[1]?.owners?.[docId] !== undefined))
+      ? 1
+      : 0;
+  const activeIdx = useMemo(() => {
+    if (!activePages.length) return 0;
+    if (!context && !sandbox) {
+      const exact = activePages.findIndex((p) => p.owners?.[docId] === pageIdx);
+      if (exact >= 0) return exact;
+      return Math.min(maxPageIdx, Math.max(leadingOffset, pageIdx + leadingOffset));
+    }
+    return Math.min(maxPageIdx, Math.max(0, pageIdx));
+  }, [activePages, context, sandbox, docId, pageIdx, maxPageIdx, leadingOffset]);
+  const current = activePages[activeIdx];
+  const visibleLeaves = current ? (single ? [current] : spread(activePages, current)) : [];
+  const pageStep = !single && visibleLeaves.length > 1 ? 2 : 1;
+  const firstVisibleIdx = visibleLeaves.length ? activePages.indexOf(visibleLeaves[0]) : activeIdx;
+  const lastVisibleIdx = visibleLeaves.length
+    ? activePages.indexOf(visibleLeaves[visibleLeaves.length - 1])
+    : activeIdx;
+  const canPrev = (firstVisibleIdx >= 0 ? firstVisibleIdx : activeIdx) > leadingOffset;
+  const canNext = (lastVisibleIdx >= 0 ? lastVisibleIdx : activeIdx) < maxPageIdx;
+
+  const toStorePageIdx = useCallback(
+    (idx: number) => {
+      if (!context && !sandbox) {
+        const p = activePages[idx];
+        if (typeof p?.owners?.[docId] === "number") return p.owners[docId];
+        return Math.max(0, idx - leadingOffset);
+      }
+      return Math.max(0, idx);
+    },
+    [context, sandbox, activePages, docId, leadingOffset],
+  );
+
+  const goPrevPage = useCallback(() => {
+    if (!canPrev) return;
+    const prevIdx = Math.max(
+      leadingOffset,
+      (firstVisibleIdx >= 0 ? firstVisibleIdx : activeIdx) - 1,
+    );
+    setPageIdx(toStorePageIdx(prevIdx));
+  }, [canPrev, leadingOffset, firstVisibleIdx, activeIdx, setPageIdx, toStorePageIdx]);
+
+  const goNextPage = useCallback(() => {
+    if (!canNext) return;
+    const nextIdx = Math.min(
+      maxPageIdx,
+      (lastVisibleIdx >= 0 ? lastVisibleIdx : activeIdx) + 1,
+    );
+    setPageIdx(toStorePageIdx(nextIdx));
+  }, [canNext, maxPageIdx, lastVisibleIdx, activeIdx, setPageIdx, toStorePageIdx]);
+
+  const canServerUndo =
+    !localUndo.length && !dirty && !branch && !sandbox && Boolean(draft?.undo?.length);
+  const canServerRedo =
+    !localRedo.length && !dirty && !branch && !sandbox && Boolean(draft?.redo?.length);
+
+  const handleUndo = useCallback(async () => {
+    if (localUndo.length) {
+      undoLocal();
+      return;
+    }
+    if (!dirty && !branch && !sandbox && draft?.undo?.length && committed && !historyBusy && !saving) {
+      setHistoryBusy(true);
+      try {
+        await send("undo_layout", { expected: committed.revision });
+        const fresh = await send("state");
+        syncFromServer(fresh);
+        setToast(`Undid saved commit · r${fresh.revision}`);
+      } catch (err: any) {
+        setToast(err.message || String(err));
+      } finally {
+        setHistoryBusy(false);
+      }
+    }
+  }, [
+    localUndo.length,
+    undoLocal,
+    dirty,
+    branch,
+    sandbox,
+    draft?.undo?.length,
+    committed,
+    historyBusy,
+    saving,
+    syncFromServer,
+    setToast,
+  ]);
+
+  const handleRedo = useCallback(async () => {
+    if (localRedo.length) {
+      redoLocal();
+      return;
+    }
+    if (!dirty && !branch && !sandbox && draft?.redo?.length && committed && !historyBusy && !saving) {
+      setHistoryBusy(true);
+      try {
+        await send("redo_layout", { expected: committed.revision });
+        const fresh = await send("state");
+        syncFromServer(fresh);
+        setToast(`Redid saved commit · r${fresh.revision}`);
+      } catch (err: any) {
+        setToast(err.message || String(err));
+      } finally {
+        setHistoryBusy(false);
+      }
+    }
+  }, [
+    localRedo.length,
+    redoLocal,
+    dirty,
+    branch,
+    sandbox,
+    draft?.redo?.length,
+    committed,
+    historyBusy,
+    saving,
+    syncFromServer,
+    setToast,
+  ]);
 
   // Studio keyboard shortcuts (Cmd/Ctrl+K, Cmd/Ctrl+S, Cmd/Ctrl+Z, Enter/Esc groups, G, [ / ]).
   useEffect(() => {
@@ -241,8 +465,8 @@ function StudioApp() {
       }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z" && !inInput) {
         e.preventDefault();
-        if (e.shiftKey) redoLocal();
-        else undoLocal();
+        if (e.shiftKey) void handleRedo();
+        else void handleUndo();
         return;
       }
       if (e.key === "Escape") {
@@ -262,7 +486,10 @@ function StudioApp() {
       if (inInput) return;
       if (e.key === "Enter" && target?.layer) {
         const owner = target.owner || docId;
-        const found = findLayerById(draft?.design?.[owner]?.layers, target.layer);
+        const ownerDoc = book?.docs?.[owner];
+        const found =
+          findLayerById(draft?.design?.[owner]?.layers, target.layer) ||
+          (ownerDoc ? findLayerById(style(ownerDoc, draft)?.layers, target.layer) : null);
         if (found?.children?.length) {
           e.preventDefault();
           const child = found.children[0];
@@ -275,17 +502,17 @@ function StudioApp() {
       if (e.key.toLowerCase() === "g") {
         setProofMode(proofMode === "Guides" ? "Clean" : "Guides");
       } else if (e.key === "[") {
-        setPageIdx(Math.max(0, clampedIdx - 1));
+        goPrevPage();
       } else if (e.key === "]") {
-        setPageIdx(Math.min(maxPageIdx, clampedIdx + 1));
+        goNextPage();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [
     commit,
-    undoLocal,
-    redoLocal,
+    handleUndo,
+    handleRedo,
     setCropMode,
     setPinDraft,
     setTarget,
@@ -293,21 +520,69 @@ function StudioApp() {
     setJumpOpen,
     proofMode,
     setProofMode,
-    clampedIdx,
-    maxPageIdx,
-    setPageIdx,
+    goPrevPage,
+    goNextPage,
     target,
     layerPath,
+    book,
     draft,
     docId,
   ]);
+
+  const changedSourceByDoc = useMemo(() => {
+    const map = new Map<string, string[]>();
+    for (const r of draft?.reconciliation || []) {
+      if (!r || r.resolved || !r.id) continue;
+      const list = map.get(r.id) || [];
+      list.push(r.reason || r.message || "Source changed");
+      map.set(r.id, list);
+    }
+    return map;
+  }, [draft?.reconciliation]);
+
+  const assetCatalog = useMemo(() => {
+    const byId = new Map<string, { id: string; variants: string[]; isFont: boolean }>();
+    const addVariant = (id: string, variant: string) => {
+      if (!id) return;
+      const existing = byId.get(id);
+      if (existing) {
+        if (!existing.variants.includes(variant)) existing.variants.push(variant);
+        existing.isFont = existing.variants.every((v) => v === "font");
+      } else {
+        byId.set(id, { id, variants: [variant], isFont: variant === "font" });
+      }
+    };
+    for (const row of uploadedAssets) {
+      addVariant(row.id, row.variant);
+    }
+    for (const d of Object.values(book?.docs || {}) as any[]) {
+      for (const a of d.art || []) addVariant(a, "proxy");
+      for (const sl of d.slots || []) {
+        if (sl.asset) addVariant(sl.asset, "proxy");
+        for (const c of sl.candidates || []) addVariant(c, "proxy");
+      }
+    }
+    for (const design of Object.values(draft?.design || {}) as any[]) {
+      if (design?.image) addVariant(design.image, "proxy");
+      for (const img of Object.values(design?.images || {}) as any[]) {
+        if (typeof img === "string") addVariant(img, "proxy");
+      }
+    }
+    for (const fn of collectCustomFonts(book, draft)) {
+      addVariant(fn, "font");
+    }
+    const items = [...byId.values()].sort((a, b) => a.id.localeCompare(b.id, "en"));
+    return {
+      images: items.filter((item) => !item.isFont),
+      fonts: items.filter((item) => item.variants.includes("font")),
+    };
+  }, [uploadedAssets, book, draft]);
 
   if (!book || !draft) return null;
 
   const volumes: string[] = draft.volumes || book.volumes || [];
   const order: string[] = draft.orders[vol] || [];
   const doc = book.docs[docId];
-  const visibleLeaves = current ? (single ? [current] : spread(activePages, current)) : [];
 
   const filteredDocs = order
     .map((k) => book.docs[k])
@@ -348,15 +623,6 @@ function StudioApp() {
           Number(style(doc || { id: "" }, draft).ppi || 300),
         )
       : null;
-
-  const allAssets = Array.from(
-    new Set<string>(
-      Object.values(book.docs || {}).flatMap((d: any) => [
-        ...(d.art || []),
-        ...(d.slots || []).flatMap((sl: any) => [sl.asset, ...(sl.candidates || [])].filter(Boolean)),
-      ]),
-    ),
-  );
 
   return (
     <>
@@ -417,16 +683,28 @@ function StudioApp() {
             <span>Sync{unresolvedRec + stagedCount > 0 ? ` (${unresolvedRec + stagedCount})` : ""}</span>
           </button>
           <button
-            title="Undo local edit (Ctrl/Cmd+Z)"
-            disabled={!localUndo.length}
-            onClick={undoLocal}
+            title={
+              localUndo.length
+                ? "Undo local edit (Ctrl/Cmd+Z)"
+                : canServerUndo
+                  ? "Undo last saved commit (Ctrl/Cmd+Z)"
+                  : "Undo (Ctrl/Cmd+Z)"
+            }
+            disabled={historyBusy || saving || (!localUndo.length && !canServerUndo)}
+            onClick={() => void handleUndo()}
           >
             <Undo2 />
           </button>
           <button
-            title="Redo local edit (Ctrl/Cmd+Shift+Z)"
-            disabled={!localRedo.length}
-            onClick={redoLocal}
+            title={
+              localRedo.length
+                ? "Redo local edit (Ctrl/Cmd+Shift+Z)"
+                : canServerRedo
+                  ? "Redo saved commit (Ctrl/Cmd+Shift+Z)"
+                  : "Redo (Ctrl/Cmd+Shift+Z)"
+            }
+            disabled={historyBusy || saving || (!localRedo.length && !canServerRedo)}
+            onClick={() => void handleRedo()}
           >
             <Redo2 />
           </button>
@@ -505,6 +783,7 @@ function StudioApp() {
                             const reviewState = draft.design?.[d.id]?.review || "Draft";
                             const reqArt = (d.slots || []).filter((sl: any) => sl.required !== false).length;
                             const totalNotes = (d.notes || []).length;
+                            const recMsgs = changedSourceByDoc.get(d.id);
                             return (
                               <button
                                 key={d.id}
@@ -517,6 +796,18 @@ function StudioApp() {
                                   <small>
                                     <b className={`rev-tag rev-${reviewState.toLowerCase()}`}>{reviewState[0]}</b>{" "}
                                     {stats ? `${stats.images}/${reqArt || stats.images} art · ${stats.notes}/${totalNotes} notes` : d.kind}
+                                    {recMsgs && (
+                                      <>
+                                        {" "}
+                                        <b
+                                          className="rev-tag"
+                                          style={{ background: "#fef3c7", color: "#9a3412" }}
+                                          title={`Changed source (${recMsgs.length}): ${recMsgs.join(" · ")}`}
+                                        >
+                                          Changed source
+                                        </b>
+                                      </>
+                                    )}
                                   </small>
                                 </div>
                                 {stats?.issues ? <i title={`${stats.issues} findings`} /> : null}
@@ -538,11 +829,19 @@ function StudioApp() {
                     key={pt.id}
                     className={target?.part === pt.id ? "outline-item active" : "outline-item"}
                     onClick={() => {
-                      const pgIdx = pages.findIndex((p) =>
+                      const navPages = context && !sandbox ? physical : pages;
+                      const pgIdx = navPages.findIndex((p) =>
                         p.ops.some((o: any) => o.part === pt.id && o.owner === docId),
                       );
-                      if (pgIdx >= 0) setPageIdx(pgIdx);
-                      setTarget({ owner: docId, part: pt.id, page: Math.max(0, pgIdx) });
+                      const localPage =
+                        pgIdx >= 0
+                          ? (navPages[pgIdx]?.owners?.[docId] ?? navPages[pgIdx]?.index ?? pgIdx)
+                          : 0;
+                      if (pgIdx >= 0) {
+                        setPageIdx(context && !sandbox ? pgIdx : Math.max(0, localPage));
+                      }
+                      if (view !== "Proof") setView("Proof");
+                      setTarget({ owner: docId, part: pt.id, page: Math.max(0, localPage) });
                       setRail("Design");
                     }}
                   >
@@ -560,7 +859,19 @@ function StudioApp() {
                           key={sl.id}
                           className={target?.slot === slotKey ? "outline-item active" : "outline-item"}
                           onClick={() => {
-                            setTarget({ owner: docId, slot: slotKey, page: 0 });
+                            const navPages = context && !sandbox ? physical : pages;
+                            const pgIdx = navPages.findIndex((p) =>
+                              p.ops.some((o: any) => o.slot === slotKey && o.owner === docId),
+                            );
+                            const localPage =
+                              pgIdx >= 0
+                                ? (navPages[pgIdx]?.owners?.[docId] ?? navPages[pgIdx]?.index ?? pgIdx)
+                                : 0;
+                            if (pgIdx >= 0) {
+                              setPageIdx(context && !sandbox ? pgIdx : Math.max(0, localPage));
+                            }
+                            if (view !== "Proof") setView("Proof");
+                            setTarget({ owner: docId, slot: slotKey, page: Math.max(0, localPage) });
                             setRail("Art");
                           }}
                         >
@@ -578,7 +889,8 @@ function StudioApp() {
               <div className="scroll pad outline-list">
                 <small className="section-head">Historian Notes ({(doc.notes || []).length})</small>
                 {(doc.notes || []).map((n: any) => {
-                  const placedPage = pages.findIndex((p) =>
+                  const navPages = context && !sandbox ? physical : pages;
+                  const placedPage = navPages.findIndex((p) =>
                     p.ops.some((o: any) => o.note === n.id && o.owner === docId),
                   );
                   const mode = draft.design?.[docId]?.notes?.[n.id]?.mode || "auto";
@@ -587,13 +899,22 @@ function StudioApp() {
                       key={n.id}
                       className={target?.note === n.id ? "outline-item active" : "outline-item"}
                       onClick={() => {
-                        if (placedPage >= 0) setPageIdx(placedPage);
-                        setTarget({ owner: docId, note: n.id, page: Math.max(0, placedPage) });
+                        const localPage =
+                          placedPage >= 0
+                            ? (navPages[placedPage]?.owners?.[docId] ??
+                              navPages[placedPage]?.index ??
+                              placedPage)
+                            : 0;
+                        if (placedPage >= 0) {
+                          setPageIdx(context && !sandbox ? placedPage : Math.max(0, localPage));
+                        }
+                        if (view !== "Proof") setView("Proof");
+                        setTarget({ owner: docId, note: n.id, page: Math.max(0, localPage) });
                         setRail("Design");
                       }}
                     >
                       <small>
-                        {mode} {placedPage >= 0 ? `· p.${pages[placedPage]?.folio}` : "· unplaced"}
+                        {mode} {placedPage >= 0 ? `· p.${navPages[placedPage]?.folio}` : "· unplaced"}
                       </small>
                       <span>{n.text.slice(0, 56)}</span>
                     </button>
@@ -604,22 +925,68 @@ function StudioApp() {
             )}
 
             {leftTab === "Assets" && (
-              <div className="scroll pad assets-grid">
-                {allAssets.map((a) => (
-                  <button
-                    key={a}
-                    className="asset-thumb"
-                    title={a}
-                    onClick={() => {
-                      setRail("Art");
-                      setToast(`Asset ${a} — select in Art Deck`);
-                    }}
-                  >
-                    <MediaImg src={mediaUrl(a)} />
-                    <small>{a.slice(0, 14)}</small>
-                  </button>
-                ))}
-                {!allAssets.length && <p className="empty">No assets referenced yet.</p>}
+              <div className="scroll pad outline-list">
+                <small className="section-head">
+                  Images ({assetCatalog.images.length}){assetsLoading ? " · loading…" : ""}
+                </small>
+                <div className="assets-grid">
+                  {assetCatalog.images.map((item) => {
+                    const thumbVariant = item.variants.includes("proxy") ? "proxy" : "art";
+                    return (
+                      <button
+                        key={item.id}
+                        className="asset-thumb"
+                        title={`${item.id} (${item.variants.join(", ")}) — click to assign to ${selectedSlot}`}
+                        onClick={() => {
+                          if (docId) {
+                            patchDoc(
+                              docId,
+                              selectedSlot === "lead"
+                                ? { image: item.id }
+                                : { images: { [selectedSlot]: item.id } },
+                              "Select artwork",
+                            );
+                            setAuditionAsset("");
+                            setRail("Art");
+                            setToast(`Assigned ${item.id} to ${selectedSlot}`);
+                          } else {
+                            setAuditionAsset(item.id);
+                            setRail("Art");
+                          }
+                        }}
+                      >
+                        <MediaImg src={mediaUrl(item.id, thumbVariant)} />
+                        <small>{item.id.slice(0, 14)}</small>
+                        <small>{item.variants.filter((v) => v !== "font").join(" · ")}</small>
+                      </button>
+                    );
+                  })}
+                </div>
+                {!assetCatalog.images.length && !assetsLoading && (
+                  <p className="empty">No image assets uploaded or referenced yet.</p>
+                )}
+
+                {assetCatalog.fonts.length > 0 && (
+                  <>
+                    <small className="section-head">Fonts ({assetCatalog.fonts.length})</small>
+                    {assetCatalog.fonts.map((item) => (
+                      <button
+                        key={`font-${item.id}`}
+                        className="outline-item"
+                        title={`${item.id} (font)`}
+                        onClick={() => {
+                          setRail("Design");
+                          setToast(`Font ${item.id} available in Design inspector`);
+                        }}
+                      >
+                        <small>
+                          <FileType style={{ width: 12, height: 12, verticalAlign: -2 }} /> font
+                        </small>
+                        <span>{item.id}</span>
+                      </button>
+                    ))}
+                  </>
+                )}
               </div>
             )}
 
@@ -695,17 +1062,23 @@ function StudioApp() {
                 </div>
                 <div className="pager">
                   <button
-                    disabled={clampedIdx <= 0}
-                    onClick={() => setPageIdx(Math.max(0, clampedIdx - 1))}
+                    disabled={!canPrev}
+                    title={pageStep > 1 ? "Previous spread ([)" : "Previous page ([)"}
+                    onClick={goPrevPage}
                   >
                     <ChevronLeft />
                   </button>
                   <small>
-                    p. {current?.folio || 1} / {totalPages || 1}
+                    p.{" "}
+                    {visibleLeaves.length > 1
+                      ? `${visibleLeaves[0]?.folio || 1}–${visibleLeaves[visibleLeaves.length - 1]?.folio || 1}`
+                      : current?.folio || 1}{" "}
+                    / {totalPages || 1}
                   </small>
                   <button
-                    disabled={clampedIdx >= maxPageIdx}
-                    onClick={() => setPageIdx(Math.min(maxPageIdx, clampedIdx + 1))}
+                    disabled={!canNext}
+                    title={pageStep > 1 ? "Next spread (])" : "Next page (])"}
+                    onClick={goNextPage}
                   >
                     <ChevronRight />
                   </button>
@@ -715,16 +1088,24 @@ function StudioApp() {
                 </button>
               </div>
 
-              {sandbox && sandboxFit && (
-                <div className={`sandbox-bar ${sandboxFit.fits ? "ok" : "warn"}`}>
+              {sandbox && (
+                <div className={`sandbox-bar ${sandboxFit && !sandboxFit.fits ? "warn" : "ok"}`}>
                   <strong>Unconstrained Sandbox</strong>
                   <span>
-                    Sandbox: {sandboxFit.sandboxCount} pp · Constrained slot: {sandboxFit.actualCount} pp ·{" "}
-                    {sandboxFit.fits ? "Fits within slot" : "Exceeds current page budget"}
+                    {sandboxFit
+                      ? `Sandbox: ${sandboxFit.sandboxCount} pp · Constrained slot: ${sandboxFit.actualCount} pp · ${
+                          sandboxFit.fits ? "Fits within slot" : "Exceeds current page budget"
+                        }`
+                      : "Checking fit…"}
                   </span>
-                  <button className="outline" onClick={toggleSandbox}>
-                    Exit sandbox
-                  </button>
+                  <div className="row">
+                    <button className="primary" onClick={applySandbox}>
+                      Apply to work
+                    </button>
+                    <button className="outline" onClick={discardSandbox}>
+                      Discard sandbox
+                    </button>
+                  </div>
                 </div>
               )}
 
@@ -840,8 +1221,8 @@ function StudioApp() {
               ))}
             </div>
             <div className="scroll pad">
-              {rail === "Design" && <DesignInspector />}
-              {rail === "Art" && <ArtDeck activePage={current} />}
+              {rail === "Design" && <DesignInspector activePage={current} inventory={inventory} />}
+              {rail === "Art" && <ArtDeck activePage={current} visibleLeaves={visibleLeaves} />}
               {rail === "Review" && <ReviewPanel />}
               {rail === "History" && <HistoryPanel />}
             </div>
@@ -872,19 +1253,7 @@ connect()
     }
     const { book, state } = await api("open_publication");
     document.title = `${book.title} · Presswright`;
-    const fontUrls = [
-      ...names.map((n) => "/" + n),
-      ...[...(book.fonts || []), ...(state.fonts || [])].map((n: string) => mediaUrl(n, "font")),
-    ];
-    const bytes = await Promise.all(
-      fontUrls.map(async (u) => {
-        const res = await (u.startsWith("/media/") ? request(u) : fetch(u));
-        if (!res.ok) throw Error(`Missing font ${u}`);
-        return res.arrayBuffer();
-      }),
-    );
-    init(bytes);
-    worker.postMessage({ fonts: bytes });
+    await loadStudioFonts(book, state);
     useStudio.getState().init(book, state);
     root.render(<StudioApp />);
   })

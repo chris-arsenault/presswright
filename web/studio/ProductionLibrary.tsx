@@ -36,6 +36,7 @@ const SUPPLIER_PRESETS = [
 export function ProductionView() {
   const {
     book,
+    committed,
     draft,
     vol,
     dirty,
@@ -53,10 +54,11 @@ export function ProductionView() {
   const [busy, setBusy] = useState(false);
   const [inspectRes, setInspectRes] = useState<any>(null);
   const [inspectPage, setInspectPage] = useState(0);
-  const [inspectMode, setInspectMode] = useState<"color" | "gray" | "proof">("color");
+  const [inspectMode, setInspectMode] = useState<"color" | "gray" | "proof" | "separations">("color");
   const [selectedReleaseJobs, setSelectedReleaseJobs] = useState<string[]>([]);
   const [supplierLabel, setSupplierLabel] = useState("");
   const [validationEvidence, setValidationEvidence] = useState("");
+  const currentRev = committed?.revision;
 
   async function refreshJobs() {
     try {
@@ -72,10 +74,33 @@ export function ProductionView() {
     return () => clearInterval(t);
   }, []);
 
+  useEffect(() => {
+    setPreflight(null);
+  }, [vol, component]);
+
+  useEffect(() => {
+    if (currentRev == null) return;
+    setSelectedReleaseJobs((prev) =>
+      prev.filter((id) =>
+        jobs.some(
+          (j) =>
+            j.job === id &&
+            j.status === "complete" &&
+            Number(j.revision) === Number(currentRev) &&
+            !j.request?.id &&
+            !j.request?.ids,
+        ),
+      ),
+    );
+  }, [currentRev, jobs]);
+
   async function runPreflight() {
     setBusy(true);
     try {
-      if (dirty) await commit("Save before preflight");
+      if (dirty) {
+        const ok = await commit("Save before preflight");
+        if (!ok) return;
+      }
       setPreflight(await send("preflight", { volume: vol, component }));
     } catch (err: any) {
       setToast(err.message || String(err));
@@ -125,34 +150,56 @@ export function ProductionView() {
   }
 
   async function confirmCoverForPrint() {
-    const pagesCount = preflight?.pages || 0;
-    if (!pagesCount) {
-      setToast("Run Preflight volume first so cover confirmation records exact page count");
-      return;
-    }
-    const stock = s.stock || "Uncoated 120gsm";
-    patchSettings(
-      {
-        stock,
-        covers: {
-          [vol]: {
-            confirmation: { stock, pages: pagesCount },
+    setBusy(true);
+    try {
+      let pagesCount =
+        component === "interior" && !dirty ? Number(preflight?.pages || 0) : 0;
+      if (!pagesCount) {
+        if (dirty) {
+          const ok = await commit("Save before confirming cover");
+          if (!ok) return;
+        }
+        const res = await send("preflight", { volume: vol, component: "interior" });
+        pagesCount = Number(res?.pages || 0);
+      }
+      if (!pagesCount) {
+        setToast("Could not determine interior volume page count");
+        return;
+      }
+      const latestSettings = useStudio.getState().draft?.settings || {};
+      const latestCoverSpec = latestSettings.covers?.[vol] || {};
+      const stock = latestSettings.stock || "Uncoated 120gsm";
+      const spine = Number(latestCoverSpec.spine ?? 24);
+      patchSettings(
+        {
+          stock,
+          covers: {
+            [vol]: {
+              spine,
+              confirmation: { stock, pages: pagesCount },
+            },
           },
         },
-      },
-      "Confirm cover geometry for print",
-    );
-    setToast(`Confirmed cover for ${pagesCount} pp on ${stock}`);
+        "Confirm cover geometry for print",
+      );
+      setToast(`Confirmed cover for ${pagesCount} pp on ${stock} (spine ${spine} pt)`);
+    } catch (err: any) {
+      setToast(err.message || String(err));
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function freezeRelease() {
     if (!selectedReleaseJobs.length || !supplierLabel.trim() || !validationEvidence.trim()) return;
+    if (dirty) {
+      setToast(
+        "Save edits and re-export volume outputs at the current revision before freezing release",
+      );
+      return;
+    }
     setBusy(true);
     try {
-      if (dirty) {
-        const ok = await commit("Save before freeze release");
-        if (!ok) return;
-      }
       await send("freeze_release", {
         expected: useStudio.getState().committed.revision,
         ids: selectedReleaseJobs,
@@ -169,6 +216,20 @@ export function ProductionView() {
       setToast(err.message || String(err));
     } finally {
       setBusy(false);
+    }
+  }
+
+  function jumpToPreflightItem(item: any) {
+    if (item.page) {
+      jumpToDiagnostic("", Math.max(0, Number(item.page) - 1));
+      useStudio.setState({
+        vol,
+        context: true,
+        sandbox: false,
+        ...(item.id && book?.docs?.[item.id] ? { docId: item.id } : {}),
+      });
+    } else {
+      jumpToDiagnostic(item.id || "", 0);
     }
   }
 
@@ -252,7 +313,7 @@ export function ProductionView() {
             />
           </div>
           <div className="row" style={{ marginTop: 8 }}>
-            <button className="outline" onClick={confirmCoverForPrint}>
+            <button className="outline" disabled={busy} onClick={confirmCoverForPrint}>
               <ShieldCheck /> Confirm cover for print
             </button>
             {coverSpec.confirmation && (
@@ -308,12 +369,7 @@ export function ProductionView() {
               <button
                 key={i}
                 className={`issue-row clickable ${item.severity || "review"}`}
-                onClick={() =>
-                  jumpToDiagnostic(
-                    item.id || "",
-                    item.page ? Math.max(0, item.page - 1) : 0,
-                  )
-                }
+                onClick={() => jumpToPreflightItem(item)}
               >
                 <small>{item.page ? `p. ${item.page}` : item.id || "Edition"}</small>
                 <span>{(item.issues || []).join(" · ")}</span>
@@ -335,6 +391,7 @@ export function ProductionView() {
                 { value: "color", label: "Color" },
                 { value: "gray", label: "Gray" },
                 { value: "proof", label: "Proof" },
+                { value: "separations", label: "Separations" },
               ]}
             />
           </div>
@@ -346,12 +403,24 @@ export function ProductionView() {
             {jobs.map((j) => {
               const isSelected = selectedReleaseJobs.includes(j.job);
               const isPdf = j.result?.url?.endsWith(".pdf");
+              const isCurrentRev =
+                currentRev != null && Number(j.revision) === Number(currentRev);
+              const isWholeVolume = !j.request?.id && !j.request?.ids;
+              const isReleasable =
+                j.status === "complete" && isCurrentRev && isWholeVolume;
+              const checkTitle = isReleasable
+                ? "Include in frozen release"
+                : j.status !== "complete"
+                  ? "Job must be complete before freezing"
+                  : !isCurrentRev
+                    ? `Exported at r${j.revision}; current revision is r${currentRev}`
+                    : "Only whole-volume outputs can be frozen";
               return (
                 <div key={j.job} className="row job-row">
                   <button
                     className={`check-pill ${isSelected ? "active" : ""}`}
-                    disabled={j.status !== "complete"}
-                    title="Include in frozen release"
+                    disabled={!isReleasable}
+                    title={checkTitle}
                     onClick={() =>
                       setSelectedReleaseJobs(
                         isSelected
@@ -365,6 +434,23 @@ export function ProductionView() {
                   <span>
                     <strong>{j.format?.toUpperCase()}</strong> ({j.request?.component || "interior"}) · Vol{" "}
                     {(j.request?.volume ?? 0) + 1} · r{j.revision} · <em>{j.status}</em>
+                    {isReleasable ? (
+                      <span
+                        className="branch-pill"
+                        style={{
+                          marginLeft: 6,
+                          padding: "1px 6px",
+                          borderRadius: 99,
+                          fontSize: 11,
+                        }}
+                      >
+                        r{currentRev} ready
+                      </span>
+                    ) : j.status === "complete" && !isCurrentRev ? (
+                      <small className="muted" style={{ marginLeft: 6 }}>
+                        stale rev
+                      </small>
+                    ) : null}
                   </span>
                   <div className="row">
                     {isPdf && (
@@ -396,10 +482,14 @@ export function ProductionView() {
               </button>
             </div>
             <div className="row wrap-chips">
-              {(inspectRes.files || []).map((f: any) => (
+              {(inspectRes.files || []).map((f: any, idx: number) => (
                 <div key={f.url} className="compare-pane">
                   <small>{f.name}</small>
-                  <MediaImg src={f.url} />
+                  {inspectRes.images?.[idx] ? (
+                    <img alt={f.name} src={`data:image/png;base64,${inspectRes.images[idx]}`} />
+                  ) : (
+                    <MediaImg src={f.url} />
+                  )}
                 </div>
               ))}
             </div>

@@ -250,10 +250,17 @@ pub fn package(response: &V) -> Res {
         let mut notes: Vec<V> = Vec::new();
         let mut slots: Vec<V> = Vec::new();
         let mut art: Vec<String> = Vec::new();
+        let page_candidates = collect_candidates(&page["candidates"]);
         if let Some(cover) = page["cover"].as_str().filter(|s| !s.is_empty()) {
             art.push(cover.to_string());
-            slots.push(json!({"id": "lead", "asset": cover, "role": "opener"}));
+            let mut lead = json!({"id": "lead", "asset": cover, "role": "opener"});
+            if !page_candidates.is_empty() {
+                lead["candidates"] = json!(&page_candidates);
+            }
+            copy_slot_metadata(&mut lead, page);
+            slots.push(lead);
         }
+        art.extend(page_candidates);
         for part in page["parts"].as_array().into_iter().flatten() {
             let pkind = part["kind"].as_str().unwrap_or("");
             if pkind == "annotation" {
@@ -263,14 +270,21 @@ pub fn package(response: &V) -> Res {
                     .or_else(|| part["passage"].as_str().filter(|s| !s.is_empty()))
                     .or_else(|| part["id"].as_str())
                     .unwrap_or("");
-                notes.push(json!({
+                let mut note_obj = json!({
                     "id": part["id"],
                     "text": part["body"],
                     "anchor": anchor,
                     "part_id": part["passage"],
                     "display": part["display"],
                     "category": part["category"]
-                }));
+                });
+                if non_empty(&part["source_id"]) {
+                    note_obj["source_id"] = part["source_id"].clone();
+                }
+                if part["references"].is_array() {
+                    note_obj["references"] = part["references"].clone();
+                }
+                notes.push(note_obj);
             } else if matches!(pkind, "image" | "panel")
                 && let Some(asset) = part["art"].as_str().filter(|s| !s.is_empty())
             {
@@ -280,13 +294,21 @@ pub fn package(response: &V) -> Res {
                     .filter(|s| !s.is_empty())
                     .unwrap_or(if parts.is_empty() { "opener" } else { "inline" });
                 let prev_part_id = parts.last().and_then(|p| p["id"].as_str()).unwrap_or("");
-                let slot = json!({
+                let mut slot = json!({
                     "id": part["id"],
                     "asset": asset,
                     "role": role,
                     "caption": part["caption"].as_str().unwrap_or(""),
                     "part_id": prev_part_id
                 });
+                let cands = collect_candidates(&part["candidates"]);
+                if !cands.is_empty() {
+                    slot["candidates"] = json!(cands);
+                }
+                if non_empty(&part["source_id"]) {
+                    slot["source_id"] = part["source_id"].clone();
+                }
+                copy_media_metadata(&mut slot, part);
                 if role == "opener" && !slots.iter().any(|x| x["role"] == "opener") {
                     slots.insert(0, slot);
                 } else {
@@ -305,13 +327,21 @@ pub fn package(response: &V) -> Res {
                     | "transition"
             ) && part["body"].as_str().is_some_and(|b| !b.is_empty())
             {
-                parts.push(json!({
+                let mut part_obj = json!({
                     "id": part["id"],
                     "body": part["body"],
                     "page_id": page["id"],
                     "kind": pkind,
                     "source_part": part
-                }));
+                });
+                if non_empty(&part["source_id"]) {
+                    part_obj["source_id"] = part["source_id"].clone();
+                }
+                if part["references"].is_array() {
+                    part_obj["references"] = part["references"].clone();
+                }
+                copy_media_metadata(&mut part_obj, part);
+                parts.push(part_obj);
             }
         }
         if parts.is_empty() && slots.is_empty() {
@@ -369,6 +399,15 @@ pub fn package(response: &V) -> Res {
         if page["lineage"].is_array() {
             doc_obj["lineage"] = page["lineage"].clone();
         }
+        if non_empty(&page["source_id"]) {
+            doc_obj["source_id"] = page["source_id"].clone();
+        } else if non_empty(&place["source_id"]) {
+            doc_obj["source_id"] = place["source_id"].clone();
+        }
+        if page["references"].is_array() {
+            doc_obj["references"] = page["references"].clone();
+        }
+        copy_media_metadata(&mut doc_obj, page);
         docs.insert(oid.to_string(), doc_obj);
     }
     let docs_val = V::Object(docs);
@@ -381,22 +420,31 @@ pub fn package(response: &V) -> Res {
             .iter()
             .all(|v| v["order"].is_array() && v["title"].is_string())
     {
-        let mut vo = vec![];
-        let mut vt = vec![];
+        let mut vo: Vec<Vec<V>> = vec![];
+        let mut vt: Vec<V> = vec![];
+        let mut assigned: HashSet<&str> = HashSet::new();
         for v in vols {
             let list: Vec<V> = v["order"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .filter(|x| x.as_str().is_some_and(|id| docs_val.get(id).is_some()))
+                .filter(|x| {
+                    x.as_str()
+                        .is_some_and(|id| docs_val.get(id).is_some() && assigned.insert(id))
+                })
                 .cloned()
                 .collect();
             if !list.is_empty() {
-                vo.push(json!(list));
+                vo.push(list);
                 vt.push(v["title"].clone());
             }
         }
-        if !vo.is_empty() {
+        if let Some(last) = vo.last_mut() {
+            for doc_id in &ordered_ids {
+                if !assigned.contains(doc_id.as_str()) {
+                    last.push(json!(doc_id));
+                }
+            }
             (json!(vo), json!(vt))
         } else {
             (json!([ordered_ids]), json!([e["title"]]))
@@ -414,6 +462,44 @@ pub fn package(response: &V) -> Res {
         "orders": orders,
         "volumes": volumes
     }))
+}
+
+fn non_empty(v: &V) -> bool {
+    match v {
+        V::Null => false,
+        V::String(s) => !s.is_empty(),
+        V::Array(a) => !a.is_empty(),
+        V::Object(m) => !m.is_empty(),
+        _ => true,
+    }
+}
+
+fn collect_candidates(v: &V) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for cand in v.as_array().into_iter().flatten() {
+        if let Some(c) = cand.as_str().filter(|s| !s.is_empty())
+            && seen.insert(c)
+        {
+            out.push(c.to_string());
+        }
+    }
+    out
+}
+
+fn copy_slot_metadata(target: &mut V, src: &V) {
+    for field in ["rendition", "renditions", "aspect", "protectedAreas"] {
+        if non_empty(&src[field]) {
+            target[field] = src[field].clone();
+        }
+    }
+}
+
+fn copy_media_metadata(target: &mut V, src: &V) {
+    copy_slot_metadata(target, src);
+    if non_empty(&src["metadata"]) {
+        target["metadata"] = src["metadata"].clone();
+    }
 }
 
 fn content_type(headers: &reqwest::header::HeaderMap) -> String {
@@ -475,5 +561,122 @@ mod tests {
         assert_eq!(pkg["orders"], json!([["pl1"]]));
         assert_eq!(pkg["docs"]["pl1"]["parts"].as_array().unwrap().len(), 1);
         assert_eq!(pkg["docs"]["pl1"]["notes"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn package_preserves_slot_candidates_metadata_and_partial_volumes() {
+        let resp = json!({
+            "edition": {"id": "ed2", "head": 7, "title": "Collected Works", "frozen": false},
+            "book": {
+                "order": [
+                    {"id": "pl1", "page": "pg1"},
+                    {"id": "pl2", "page": "pg2"},
+                    {"id": "pl3", "page": "pg3"}
+                ],
+                "volumes": [
+                    {"title": "Volume I", "order": ["pl1"]},
+                    {"title": "Volume II", "order": ["pl2"]}
+                ],
+                "pages": [
+                    {
+                        "id": "pg1",
+                        "source_id": "src-pg1",
+                        "title": "Scene One",
+                        "kind": "Scene",
+                        "cover": "cover-main.png",
+                        "candidates": ["cover-alt-1.png", "cover-alt-2.png"],
+                        "aspect": 1.5,
+                        "protectedAreas": [[0.1, 0.2, 0.3, 0.4]],
+                        "renditions": {"lead": {"cover-main.png": "cover-main-print.tif"}},
+                        "parts": [
+                            {
+                                "id": "pt1",
+                                "source_id": "src-pt1",
+                                "kind": "paragraph",
+                                "body": "Opening lines.",
+                                "references": [{"id": "pl2", "label": "See Scene Two", "kind": "crossref"}]
+                            },
+                            {
+                                "id": "img1",
+                                "source_id": "src-img1",
+                                "kind": "image",
+                                "art": "plate-a.png",
+                                "candidates": ["plate-b.png", "plate-c.png"],
+                                "aspect": 0.75,
+                                "rendition": "plate-a-cmyk.tif",
+                                "protectedAreas": [[0.25, 0.25, 0.5, 0.5]]
+                            }
+                        ]
+                    },
+                    {
+                        "id": "pg2",
+                        "title": "Scene Two",
+                        "kind": "Scene",
+                        "parts": [{"id": "pt2", "kind": "paragraph", "body": "Middle lines."}]
+                    },
+                    {
+                        "id": "pg3",
+                        "title": "Epilogue",
+                        "kind": "Scene",
+                        "parts": [{"id": "pt3", "kind": "paragraph", "body": "Closing lines."}]
+                    }
+                ],
+                "library": []
+            }
+        });
+        let pkg = package(&resp).expect("valid package");
+        let norm = crate::normalize_package(pkg.clone())
+            .expect("partial book.volumes must normalize without unassigned-doc error");
+        assert_eq!(norm["orders"], json!([["pl1"], ["pl2", "pl3"]]));
+        assert_eq!(norm["volumes"], json!(["Volume I", "Volume II"]));
+
+        let d1 = &norm["docs"]["pl1"];
+        assert_eq!(d1["source_id"], json!("src-pg1"));
+        assert_eq!(d1["aspect"], json!(1.5));
+        assert_eq!(d1["protectedAreas"], json!([[0.1, 0.2, 0.3, 0.4]]));
+        assert_eq!(
+            d1["renditions"]["lead"]["cover-main.png"],
+            json!("cover-main-print.tif")
+        );
+
+        let slots = d1["slots"].as_array().unwrap();
+        assert_eq!(slots[0]["id"], json!("lead"));
+        assert_eq!(
+            slots[0]["candidates"],
+            json!(["cover-alt-1.png", "cover-alt-2.png"])
+        );
+        assert_eq!(slots[0]["aspect"], json!(1.5));
+        assert_eq!(slots[0]["protectedAreas"], json!([[0.1, 0.2, 0.3, 0.4]]));
+
+        assert_eq!(slots[1]["id"], json!("img1"));
+        assert_eq!(slots[1]["source_id"], json!("src-img1"));
+        assert_eq!(
+            slots[1]["candidates"],
+            json!(["plate-b.png", "plate-c.png"])
+        );
+        assert_eq!(slots[1]["aspect"], json!(0.75));
+        assert_eq!(slots[1]["rendition"], json!("plate-a-cmyk.tif"));
+        assert_eq!(slots[1]["protectedAreas"], json!([[0.25, 0.25, 0.5, 0.5]]));
+
+        assert_eq!(d1["parts"][0]["source_id"], json!("src-pt1"));
+        assert_eq!(
+            d1["parts"][0]["references"],
+            json!([{"id": "pl2", "label": "See Scene Two", "kind": "crossref"}])
+        );
+
+        let art = d1["art"].as_array().unwrap();
+        for expected in [
+            "cover-main.png",
+            "cover-alt-1.png",
+            "cover-alt-2.png",
+            "plate-a.png",
+            "plate-b.png",
+            "plate-c.png",
+        ] {
+            assert!(
+                art.iter().any(|x| x == expected),
+                "missing {expected} in doc.art"
+            );
+        }
     }
 }

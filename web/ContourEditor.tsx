@@ -4,9 +4,20 @@ import { type Point, ellipse, rectangle, trace } from "./contour";
 
 export function ContourEditor({ frame, load, save }: any) {
   const canvas = useRef<HTMLCanvasElement>(null);
-  const [points, set] = useState<Point[]>(frame.contour || rectangle);
+  const [points, set] = useState<Point[]>(frame?.contour || rectangle);
   const [error, fail] = useState(""),
     [drag, move] = useState(-1);
+  const contourKey = JSON.stringify(frame?.contour ?? null);
+  useEffect(() => {
+    const parsed: Point[] | null = contourKey ? JSON.parse(contourKey) : null;
+    set(
+      Array.isArray(parsed) && parsed.length >= 3
+        ? parsed.map(([x, y]) => [x, y] as Point)
+        : rectangle,
+    );
+    move(-1);
+    fail("");
+  }, [frame?.owner, frame?.slot, frame?.asset, contourKey]);
   const width = 300,
     height = Math.max(
       60,
@@ -113,6 +124,7 @@ export function ContourEditor({ frame, load, save }: any) {
                 if (points.length > 3) set(points.filter((_, n) => n !== i));
               }}
               onPointerDown={(e) => {
+                if (e.button !== 0) return;
                 e.currentTarget.ownerSVGElement!.setPointerCapture(e.pointerId);
                 move(i);
               }}

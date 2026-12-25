@@ -28,6 +28,7 @@ stop:
 
 test: web server
 	pnpm test
+	pnpm run test:verify
 	cargo test --locked
 
 check: test

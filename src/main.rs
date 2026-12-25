@@ -100,6 +100,104 @@ fn args_digest(op: &str, a: &V) -> String {
     yarnomancy::hex(&Sha256::digest(raw))
 }
 
+fn push_unique_id(out: &mut Vec<String>, candidate: &str) {
+    if !candidate.is_empty() && !out.iter().any(|existing| existing == candidate) {
+        out.push(candidate.to_owned());
+    }
+}
+
+fn affected_ids(op: &str, a: &V, before: &V, after: &V, receipt: &V) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(doc_id) = a["id"].as_str() {
+        push_unique_id(&mut out, doc_id);
+    }
+    if !matches!(op, "edit_alternative" | "create_alternative") {
+        for change in a["changes"].as_array().into_iter().flatten() {
+            if let Some(doc_id) = change["id"].as_str() {
+                push_unique_id(&mut out, doc_id);
+            }
+        }
+    }
+    if let Some(doc_id) = receipt["migrated"]["id"].as_str() {
+        push_unique_id(&mut out, doc_id);
+    }
+    if before["design"] != after["design"] {
+        let mut keys: Vec<&str> = Vec::new();
+        for map in [before["design"].as_object(), after["design"].as_object()]
+            .into_iter()
+            .flatten()
+        {
+            for key in map.keys() {
+                if !keys.contains(&key.as_str()) {
+                    keys.push(key.as_str());
+                }
+            }
+        }
+        keys.sort_unstable();
+        for key in keys {
+            if before["design"].get(key) != after["design"].get(key) {
+                push_unique_id(&mut out, key);
+            }
+        }
+    }
+    if before["orders"] != after["orders"] || (op == "apply_change_set" && a["orders"].is_array()) {
+        let pos_in = |orders: &V, target: &str| -> Option<(usize, usize)> {
+            orders.as_array().and_then(|vols| {
+                vols.iter().enumerate().find_map(|(vi, list)| {
+                    list.as_array()
+                        .and_then(|arr| arr.iter().position(|x| x == target))
+                        .map(|pi| (vi, pi))
+                })
+            })
+        };
+        for list in after["orders"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .chain(before["orders"].as_array().into_iter().flatten())
+        {
+            for item in list.as_array().into_iter().flatten() {
+                if let Some(doc_id) = item.as_str()
+                    && pos_in(&before["orders"], doc_id) != pos_in(&after["orders"], doc_id)
+                {
+                    push_unique_id(&mut out, doc_id);
+                }
+            }
+        }
+    }
+    if before["volumes"] != after["volumes"] {
+        let before_vols = before["volumes"].as_array();
+        let after_vols = after["volumes"].as_array();
+        let count = before_vols
+            .map_or(0, Vec::len)
+            .max(after_vols.map_or(0, Vec::len));
+        for vi in 0..count {
+            if before_vols.and_then(|v| v.get(vi)) != after_vols.and_then(|v| v.get(vi)) {
+                for doc_id in after["orders"]
+                    .get(vi)
+                    .and_then(V::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(V::as_str)
+                {
+                    push_unique_id(&mut out, doc_id);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn advance_current_alternative_bases(s: &mut V, prev_rev: u64, next_rev: u64) {
+    if let Some(alts) = s["alternatives"].as_object_mut() {
+        for alt in alts.values_mut() {
+            if alt["base"].as_u64() == Some(prev_rev) {
+                alt["base"] = json!(next_rev);
+            }
+        }
+    }
+}
+
 async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
     if !a.is_object() {
         return Err("Expected an argument object".into());
@@ -328,7 +426,14 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
     }
     let rev = s["revision"].as_u64().ok_or("Corrupt edition revision")?;
     if op == "list_alternatives" {
-        return Ok(json!({"revision": rev, "alternatives": s["alternatives"]}));
+        let mut alts = s["alternatives"].clone();
+        if let Some(map) = alts.as_object_mut() {
+            for alt in map.values_mut() {
+                let stale = alt["base"].as_u64().is_some_and(|b| b < rev);
+                alt["needsRebase"] = json!(stale);
+            }
+        }
+        return Ok(json!({"revision": rev, "alternatives": alts}));
     }
     let mut alt_state = false;
     if let Some(name) = a["alternative"].as_str()
@@ -595,6 +700,8 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
         return Err(format!("Edition changed. Refresh revision {rev}"));
     }
 
+    let mut before_layout = json!({});
+    alternatives::copy_layout(&mut before_layout, &s);
     let mut receipt = json!({});
     let mut book = None;
     match op {
@@ -781,30 +888,44 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
         }
         "resolve_binding" => {
             let item_clone = s["reconciliation"]
-                .as_array_mut()
-                .and_then(|items| items.iter_mut().find(|x| x["key"] == a["binding"]))
-                .map(|item| {
-                    item["resolved"] = json!(true);
-                    item.clone()
-                })
+                .as_array()
+                .and_then(|items| items.iter().find(|x| x["key"] == a["binding"]))
+                .cloned()
                 .ok_or("Unknown binding")?;
             // Optional split/merge confirmation: migrate part & anchor overrides to chosen target passage.
-            if let Some(target_part) = a["part"].as_str()
-                && let Some(doc_id) = item_clone["id"].as_str()
-                && let Some(from_part) = item_clone["from"].as_str()
-            {
+            if let Some(target_part) = a["part"].as_str() {
+                let from_part = item_clone["from"]
+                    .as_str()
+                    .filter(|p| !p.is_empty())
+                    .ok_or("This reconciliation finding has no source passage to migrate")?;
+                let doc_id = item_clone["id"]
+                    .as_str()
+                    .filter(|d| !d.is_empty())
+                    .ok_or("This reconciliation finding has no target work")?;
+                if s["design"][doc_id]["locked"] == true {
+                    return Err("Unlock before migrating bindings".into());
+                }
                 let valid = docs[doc_id]["parts"]
                     .as_array()
                     .is_some_and(|arr| arr.iter().any(|p| p["id"] == target_part));
                 if !valid {
                     return Err("Unknown target passage for migration".into());
                 }
-                let local = &mut s["design"][doc_id];
-                if let Some(old_ov) = local["parts"]
-                    .as_object_mut()
-                    .and_then(|m| m.remove(from_part))
+                if let Some(candidates) = item_clone["candidates"].as_array()
+                    && !candidates.is_empty()
+                    && !candidates.iter().any(|c| c == target_part)
                 {
-                    local["parts"][target_part] = old_ov;
+                    receipt["warning"] = json!(format!(
+                        "Target passage {target_part} was not listed among lineage candidates"
+                    ));
+                }
+                let local = &mut s["design"][doc_id];
+                if from_part != target_part
+                    && let Some(old_ov) = local["parts"]
+                        .as_object_mut()
+                        .and_then(|m| m.remove(from_part))
+                {
+                    merge(&mut local["parts"][target_part], &old_ov);
                 }
                 for kind in ["notes", "placements"] {
                     for entry in local[kind]
@@ -819,6 +940,12 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
                     }
                 }
                 receipt["migrated"] = json!({"id": doc_id, "from": from_part, "to": target_part});
+            }
+            if let Some(item) = s["reconciliation"]
+                .as_array_mut()
+                .and_then(|items| items.iter_mut().find(|x| x["key"] == a["binding"]))
+            {
+                item["resolved"] = json!(true);
             }
         }
         "refresh_package" => {
@@ -1016,6 +1143,17 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
         s["undo"] = json!([]);
         s["redo"] = json!([]);
     }
+    if book.is_none() && alternatives::same(&before_layout, &s) {
+        advance_current_alternative_bases(&mut s, rev, rev + 1);
+    }
+    let changed_ids = affected_ids(op, &a, &before_layout, &s, &receipt);
+    let entry_id = if !k.is_empty() {
+        k.to_owned()
+    } else if changed_ids.len() == 1 {
+        changed_ids[0].clone()
+    } else {
+        String::new()
+    };
     s["revision"] = json!(rev + 1);
     if !s["history"].is_array() {
         s["history"] = json!([]);
@@ -1027,14 +1165,15 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
                 "revision": rev + 1,
                 "author": a["author"],
                 "label": a["label"].as_str().unwrap_or(op),
-                "id": k
+                "id": entry_id,
+                "ids": changed_ids
             }),
         );
         history.truncate(store::MAX_CHECKPOINTS as usize);
     }
     receipt["publication"] = json!(uid);
     receipt["revision"] = json!(rev + 1);
-    store::save(
+    let pruned_keys = store::save(
         &app.pool,
         uid,
         book.as_ref().unwrap_or(&source),
@@ -1044,6 +1183,9 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
         (!token.is_empty()).then_some((token.as_str(), op, digest.as_str(), &receipt)),
     )
     .await?;
+    for key in pruned_keys {
+        objects::delete_temp(&app, &key).await;
+    }
     Ok(receipt)
 }
 
@@ -1150,24 +1292,40 @@ async fn maybe_offload(app: &AppState, actor: &Actor, value: V, mcp: bool) -> Re
             && let Ok(transfer) = objects::presign_get(app, &s3_key, "application/json").await
         {
             if mcp {
-                let text = value["result"]["content"]
-                    .as_array()
+                let items = value["result"]["content"].as_array();
+                let text = items
                     .and_then(|arr| arr.iter().find(|x| x["type"] == "text"))
                     .and_then(|x| x["text"].as_str());
                 let summary = match text {
                     Some(t) if t.len() < 512 * 1024 => t,
                     _ => "Large operation result",
                 };
+                let first = json!({"type": "text", "text": summary});
+                let mut kept_bytes = serde_json::to_vec(&first).map_or(summary.len(), |v| v.len());
+                let mut content = vec![first];
+                for block in items.into_iter().flatten() {
+                    if block["type"] == "image"
+                        && let Some(data) = block["data"].as_str()
+                        && data.len() < 500 * 1024
+                        && kept_bytes + data.len() < 600 * 1024
+                    {
+                        kept_bytes += data.len();
+                        content.push(block.clone());
+                    }
+                }
+                content.push(json!({
+                    "type": "resource_link",
+                    "uri": transfer,
+                    "name": "Result",
+                    "mimeType": "application/json"
+                }));
                 return (
                     [(header::CACHE_CONTROL, "no-store")],
                     Json(json!({
                         "id": value["id"],
                         "jsonrpc": "2.0",
                         "result": {
-                            "content": [
-                                {"type": "text", "text": summary},
-                                {"type": "resource_link", "uri": transfer, "name": "Result", "mimeType": "application/json"}
-                            ]
+                            "content": content
                         }
                     })),
                 )
@@ -1412,4 +1570,76 @@ async fn main() -> Result<()> {
         axum::serve(listener, router.fallback_service(ServeDir::new("dist"))).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn affected_ids_collects_changes_deduped_in_order() {
+        let before = json!({
+            "orders": [["w1", "w2", "w3"]],
+            "volumes": ["Volume I"],
+            "design": {"w1": {}, "w2": {}}
+        });
+        let after = json!({
+            "orders": [["w1", "w2", "w3"]],
+            "volumes": ["Volume I"],
+            "design": {"w1": {"zoom": 1.2}, "w2": {"zoom": 1.1}}
+        });
+        let args = json!({
+            "changes": [
+                {"id": "w2", "patch": {"zoom": 1.1}},
+                {"id": "w1", "patch": {"zoom": 1.2}},
+                {"id": "w2", "patch": {"zoom": 1.1}}
+            ]
+        });
+        assert_eq!(
+            affected_ids("apply_change_set", &args, &before, &after, &json!({})),
+            vec!["w2".to_string(), "w1".to_string()]
+        );
+        // Branch-only alternative edits must not attach active work IDs to active history entries.
+        assert!(affected_ids("edit_alternative", &args, &before, &before, &json!({})).is_empty());
+        assert!(affected_ids("create_alternative", &args, &before, &before, &json!({})).is_empty());
+    }
+
+    #[test]
+    fn affected_ids_detects_order_and_volume_and_design_diffs() {
+        let before = json!({
+            "orders": [["w1", "w2"], ["w3"]],
+            "volumes": ["Vol I", "Vol II"],
+            "design": {"w1": {}, "w3": {}}
+        });
+        let after = json!({
+            "orders": [["w2", "w1"], ["w3"]],
+            "volumes": ["Vol I", "Vol II Revised"],
+            "design": {"w1": {}, "w3": {"template": "plate"}}
+        });
+        assert_eq!(
+            affected_ids(
+                "accept_alternative",
+                &json!({}),
+                &before,
+                &after,
+                &json!({})
+            ),
+            vec!["w3".to_string(), "w2".to_string(), "w1".to_string()]
+        );
+    }
+
+    #[test]
+    fn advance_bases_keeps_current_and_peer_branches_fresh_without_hiding_stale() {
+        let mut s = json!({
+            "alternatives": {
+                "edited": {"base": 5, "label": "Edited", "steps": []},
+                "peer": {"base": 5, "label": "Peer", "steps": []},
+                "stale": {"base": 3, "label": "Stale", "steps": []}
+            }
+        });
+        advance_current_alternative_bases(&mut s, 5, 6);
+        assert_eq!(s["alternatives"]["edited"]["base"], json!(6));
+        assert_eq!(s["alternatives"]["peer"]["base"], json!(6));
+        assert_eq!(s["alternatives"]["stale"]["base"], json!(3));
+    }
 }

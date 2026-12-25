@@ -1,5 +1,15 @@
-import React, { useMemo, useState } from "react";
-import { BookOpen, CheckCircle2, Layers, MessageSquare, Search, ShieldCheck, X } from "lucide-react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import {
+  BookOpen,
+  CheckCircle2,
+  Layers,
+  Lock,
+  MessageSquare,
+  Plus,
+  Search,
+  ShieldCheck,
+  X,
+} from "lucide-react";
 import { mediaUrl } from "../api";
 import { defaults, names } from "../engine";
 import { useStudio } from "../store";
@@ -9,14 +19,43 @@ import { SwatchPicker } from "./Scrubber";
 export function PublicationView() {
   const { book, draft, patchSettings, setVol, setView, openDoc, setRail } = useStudio();
   const [indexQuery, setIndexQuery] = useState("");
+  const [aliasInput, setAliasInput] = useState("");
+  const [canonicalInput, setCanonicalInput] = useState("");
 
   const volumes: string[] = draft.volumes || book.volumes || [];
   const s = { ...defaults, ...(draft.settings || {}) };
-  const allFonts = [...names, ...(book.fonts || []), ...(draft.fonts || [])];
+  const allFonts = Array.from(new Set([...names, ...(book.fonts || []), ...(draft.fonts || [])]));
 
-  const crossIndex = useMemo(() => {
+  const lockedWorks = useMemo(() => {
+    const design = draft.design || {};
+    return Object.entries(design)
+      .filter(([, d]: [string, any]) => Boolean(d?.locked))
+      .map(([id]) => ({
+        id,
+        title: book.docs?.[id]?.title || id,
+      }));
+  }, [book.docs, draft.design]);
+  const hasLockedWorks = lockedWorks.length > 0;
+
+  const totalWorks = useMemo(
+    () => (draft.orders || []).reduce((acc: number, o: string[]) => acc + (o?.length || 0), 0),
+    [draft.orders],
+  );
+
+  const synonymEntries = useMemo(
+    () =>
+      Object.entries(draft.settings?.synonyms || {})
+        .filter(
+          (entry): entry is [string, string] =>
+            Boolean(entry[0]) && typeof entry[1] === "string" && Boolean(entry[1]),
+        )
+        .sort((a, b) => a[0].localeCompare(b[0], "en")),
+    [draft.settings?.synonyms],
+  );
+
+  const allCrossIndex = useMemo(() => {
     const terms = new Map<string, Array<{ id: string; vol: number; title: string }>>();
-    const synonyms = s.synonyms || {};
+    const synonyms = draft.settings?.synonyms || {};
     (draft.orders || []).forEach((order: string[], v: number) => {
       for (const id of order) {
         const d = book.docs?.[id];
@@ -35,11 +74,30 @@ export function PublicationView() {
         }
       }
     });
+    return [...terms.entries()].sort((a, b) => a[0].localeCompare(b[0], "en"));
+  }, [book, draft]);
+
+  const crossIndex = useMemo(() => {
     const q = indexQuery.trim().toLowerCase();
-    return [...terms.entries()]
-      .filter(([term]) => !q || term.toLowerCase().includes(q))
-      .sort((a, b) => a[0].localeCompare(b[0], "en"));
-  }, [book, draft, s.synonyms, indexQuery]);
+    if (!q) return allCrossIndex;
+    return allCrossIndex.filter(
+      ([term, refs]) =>
+        term.toLowerCase().includes(q) || refs.some((r) => r.title.toLowerCase().includes(q)),
+    );
+  }, [allCrossIndex, indexQuery]);
+
+  const addSynonym = () => {
+    const alias = aliasInput.trim();
+    const canonical = canonicalInput.trim();
+    if (!alias || !canonical || alias === canonical) return;
+    patchSettings({ synonyms: { [alias]: canonical } }, `Merge index alias "${alias}"`);
+    setAliasInput("");
+    setCanonicalInput("");
+  };
+
+  const removeSynonym = (alias: string) => {
+    patchSettings({ synonyms: { [alias]: null } }, `Remove index alias "${alias}"`);
+  };
 
   const threads: any[] = draft.threads || [];
   const openThreads = threads.filter((t) => t.status === "open" || t.status === "ready");
@@ -115,6 +173,40 @@ export function PublicationView() {
       <div className="prod-grid">
         <section className="prod-card">
           <h3>Shared Edition System</h3>
+          {hasLockedWorks && (
+            <div
+              className="warn-line"
+              role="status"
+              style={{ flexDirection: "column", alignItems: "flex-start" }}
+            >
+              <div className="row" style={{ gap: 6, justifyContent: "flex-start" }}>
+                <Lock />
+                <strong>
+                  {lockedWorks.length} locked {lockedWorks.length === 1 ? "work" : "works"} in this
+                  edition
+                </strong>
+              </div>
+              <span>
+                Locked works protect their local overrides and block saving shared typeface, ink,
+                accent, or paper changes that would affect them. Unlock them first if a shared
+                update should apply.
+              </span>
+              <div className="row wrap-chips">
+                {lockedWorks.slice(0, 4).map((w) => (
+                  <button
+                    key={w.id}
+                    type="button"
+                    className="ghost-sm"
+                    title={`Open locked work: ${w.title}`}
+                    onClick={() => openDoc(w.id)}
+                  >
+                    <Lock /> {w.title.length > 22 ? `${w.title.slice(0, 22)}…` : w.title}
+                  </button>
+                ))}
+                {lockedWorks.length > 4 && <small>+{lockedWorks.length - 4} more</small>}
+              </div>
+            </div>
+          )}
           <small className="section-head">Base Typeface</small>
           <div className="font-pills">
             {allFonts.map((f, i) => (
@@ -175,9 +267,16 @@ export function PublicationView() {
       </div>
 
       <section className="prod-card">
-        <div className="row">
-          <h3>Cross-Volume Index ({crossIndex.length} terms)</h3>
-          <div className="search" style={{ width: 240 }}>
+        <div className="row" style={{ flexWrap: "wrap", gap: 10 }}>
+          <div>
+            <h3 style={{ margin: 0 }}>Cross-Volume Index ({crossIndex.length} terms)</h3>
+            <small>
+              {volumes.length} {volumes.length === 1 ? "volume" : "volumes"} · {totalWorks}{" "}
+              {totalWorks === 1 ? "work" : "works"} · {synonymEntries.length}{" "}
+              {synonymEntries.length === 1 ? "synonym" : "synonyms"}
+            </small>
+          </div>
+          <div className="search" style={{ width: 240, marginBottom: 0 }}>
             <Search />
             <input
               placeholder="Search index across all volumes…"
@@ -186,24 +285,105 @@ export function PublicationView() {
             />
           </div>
         </div>
-        <div className="cross-index-grid">
-          {crossIndex.slice(0, 120).map(([term, refs]) => (
-            <div key={term} className="index-entry">
-              <strong>{term}</strong>
-              <div className="row">
-                {refs.map((r) => (
-                  <button
-                    key={r.id}
-                    className="ghost-sm"
-                    title={r.title}
-                    onClick={() => openDoc(r.id)}
-                  >
-                    Vol {r.vol + 1} · {r.title.slice(0, 18)}
-                  </button>
-                ))}
-              </div>
+
+        <div className="sync-card" style={{ marginTop: 4 }}>
+          <div className="row" style={{ flexWrap: "wrap", gap: 6 }}>
+            <small className="section-head">
+              Synonym Merges ({synonymEntries.length})
+            </small>
+            <div className="row" style={{ gap: 6, flex: 1, justifyContent: "flex-end", minWidth: 260 }}>
+              <input
+                className="inline-input"
+                style={{ maxWidth: 180 }}
+                placeholder="Alias term…"
+                list="pub-index-terms"
+                value={aliasInput}
+                onChange={(e) => setAliasInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") addSynonym();
+                }}
+              />
+              <small>→</small>
+              <input
+                className="inline-input"
+                style={{ maxWidth: 180 }}
+                placeholder="Canonical term…"
+                list="pub-index-terms"
+                value={canonicalInput}
+                onChange={(e) => setCanonicalInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") addSynonym();
+                }}
+              />
+              <button
+                type="button"
+                className="outline"
+                disabled={
+                  !aliasInput.trim() ||
+                  !canonicalInput.trim() ||
+                  aliasInput.trim() === canonicalInput.trim()
+                }
+                onClick={addSynonym}
+              >
+                <Plus /> Merge
+              </button>
             </div>
-          ))}
+          </div>
+          <datalist id="pub-index-terms">
+            {allCrossIndex.slice(0, 200).map(([term]) => (
+              <option key={term} value={term} />
+            ))}
+          </datalist>
+          {synonymEntries.length > 0 && (
+            <div className="row wrap-chips" style={{ justifyContent: "flex-start" }}>
+              {synonymEntries.map(([alias, canonical]) => (
+                <button
+                  key={alias}
+                  type="button"
+                  className="outline"
+                  style={{ padding: "3px 8px", fontSize: 11 }}
+                  title={`Remove synonym: ${alias} → ${canonical}`}
+                  onClick={() => removeSynonym(alias)}
+                >
+                  <span>
+                    {alias} → {canonical}
+                  </span>
+                  <X />
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="cross-index-grid">
+          {crossIndex.slice(0, 120).map(([term, refs]) => {
+            const volCount = new Set(refs.map((r) => r.vol)).size;
+            return (
+              <div key={term} className="index-entry">
+                <div className="row" style={{ gap: 6 }}>
+                  <strong>{term}</strong>
+                  <small title={`${volCount} volume(s), ${refs.length} work(s)`}>
+                    {volCount} {volCount === 1 ? "vol" : "vols"} · {refs.length}{" "}
+                    {refs.length === 1 ? "work" : "works"}
+                  </small>
+                </div>
+                <div className="row wrap-chips" style={{ justifyContent: "flex-start", marginTop: 4 }}>
+                  {refs.map((r) => (
+                    <button
+                      key={r.id}
+                      type="button"
+                      className="ghost-sm"
+                      title={`Jump to Vol ${r.vol + 1}: ${r.title}`}
+                      onClick={() => openDoc(r.id)}
+                    >
+                      Vol {r.vol + 1} · {r.title.length > 18 ? `${r.title.slice(0, 18)}…` : r.title}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            );
+          })}
+          {!crossIndex.length && <p className="empty">No matching index terms across volumes.</p>}
         </div>
       </section>
     </div>
@@ -211,8 +391,10 @@ export function PublicationView() {
 }
 
 export function FocusJumpModal() {
-  const { book, draft, jumpOpen, setJumpOpen, openDoc, setTarget } = useStudio();
+  const { book, draft, jumpOpen, setJumpOpen, openDoc, setTarget, setRail } = useStudio();
   const [query, setQuery] = useState("");
+  const [selectedIdx, setSelectedIdx] = useState(0);
+  const listRef = useRef<HTMLDivElement>(null);
 
   const results = useMemo(() => {
     if (!jumpOpen || !book || !draft) return [];
@@ -258,10 +440,34 @@ export function FocusJumpModal() {
     return out.slice(0, 24);
   }, [jumpOpen, book, draft, query]);
 
+  const activeIdx = results.length ? Math.min(selectedIdx, results.length - 1) : 0;
+
+  useEffect(() => {
+    if (!jumpOpen) return;
+    const el = listRef.current?.children[activeIdx] as HTMLElement | undefined;
+    el?.scrollIntoView({ block: "nearest" });
+  }, [activeIdx, jumpOpen]);
+
+  const closeModal = () => {
+    setJumpOpen(false);
+    setSelectedIdx(0);
+  };
+
+  const selectItem = (item: (typeof results)[number]) => {
+    openDoc(item.id);
+    if (item.noteId) {
+      setTarget({ owner: item.id, note: item.noteId, page: 0 });
+      setRail("Design");
+    }
+    setJumpOpen(false);
+    setQuery("");
+    setSelectedIdx(0);
+  };
+
   if (!jumpOpen) return null;
 
   return (
-    <div className="modal-backdrop" onClick={() => setJumpOpen(false)}>
+    <div className="modal-backdrop" onClick={closeModal}>
       <div className="jump-modal" onClick={(e) => e.stopPropagation()}>
         <div className="jump-input">
           <Search />
@@ -269,41 +475,54 @@ export function FocusJumpModal() {
             autoFocus
             placeholder="Jump to any work, heading, or note across all volumes…"
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setSelectedIdx(0);
+            }}
             onKeyDown={(e) => {
-              if (e.key === "Escape") setJumpOpen(false);
-              if (e.key === "Enter" && results[0]) {
-                openDoc(results[0].id);
-                if (results[0].noteId) {
-                  setTarget({ owner: results[0].id, note: results[0].noteId, page: 0 });
+              if (e.key === "Escape") {
+                closeModal();
+              } else if (e.key === "ArrowDown") {
+                e.preventDefault();
+                if (results.length) setSelectedIdx((prev) => (prev + 1) % results.length);
+              } else if (e.key === "ArrowUp") {
+                e.preventDefault();
+                if (results.length) {
+                  setSelectedIdx((prev) => (prev - 1 + results.length) % results.length);
                 }
-                setJumpOpen(false);
-                setQuery("");
+              } else if (e.key === "Enter" && results[activeIdx]) {
+                e.preventDefault();
+                selectItem(results[activeIdx]);
               }
             }}
           />
-          <button className="ghost-sm" onClick={() => setJumpOpen(false)}>
+          <button type="button" className="ghost-sm" onClick={closeModal}>
             <X />
           </button>
         </div>
-        <div className="jump-list">
-          {results.map((item, i) => (
-            <button
-              key={`${item.kind}-${item.id}-${item.noteId || i}`}
-              className="jump-item"
-              onClick={() => {
-                openDoc(item.id);
-                if (item.noteId) {
-                  setTarget({ owner: item.id, note: item.noteId, page: 0 });
+        <div className="jump-list" ref={listRef} role="listbox">
+          {results.map((item, i) => {
+            const active = i === activeIdx;
+            return (
+              <button
+                key={`${item.kind}-${item.id}-${item.noteId || i}`}
+                type="button"
+                role="option"
+                aria-selected={active}
+                className={active ? "jump-item active" : "jump-item"}
+                style={
+                  active
+                    ? { background: "#faf5ef", boxShadow: "inset 3px 0 0 var(--red)" }
+                    : undefined
                 }
-                setJumpOpen(false);
-                setQuery("");
-              }}
-            >
-              <strong>{item.title}</strong>
-              <small>{item.sub}</small>
-            </button>
-          ))}
+                onMouseEnter={() => setSelectedIdx(i)}
+                onClick={() => selectItem(item)}
+              >
+                <strong>{item.title}</strong>
+                <small>{item.sub}</small>
+              </button>
+            );
+          })}
           {!results.length && <p className="empty">No matching works or notes.</p>}
         </div>
       </div>
