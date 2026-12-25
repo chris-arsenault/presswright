@@ -1,4 +1,5 @@
 pub mod edition;
+pub mod mcp;
 pub mod yarnomancy;
 
 use serde_json::{Value as V, json};

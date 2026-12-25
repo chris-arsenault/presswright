@@ -4,6 +4,7 @@ use serde_json::{Value as V, json};
 use sqlx::PgPool;
 
 const FIELDS: [&str; 5] = ["orders", "volumes", "templates", "settings", "design"];
+const MAX_UNDO_DEPTH: usize = 20;
 
 pub fn copy_layout(target: &mut V, src: &V) {
     for k in FIELDS {
@@ -19,10 +20,11 @@ pub fn record(s: &mut V, rev: u64) {
     if !s["undo"].is_array() {
         s["undo"] = json!([]);
     }
-    let list = s["undo"].as_array_mut().unwrap();
-    list.push(json!(rev));
-    if list.len() > 100 {
-        list.remove(0);
+    if let Some(list) = s["undo"].as_array_mut() {
+        list.push(json!(rev));
+        while list.len() > MAX_UNDO_DEPTH {
+            list.remove(0);
+        }
     }
     s["redo"] = json!([]);
 }
@@ -54,7 +56,12 @@ pub async fn restore(pool: &PgPool, uid: &str, s: &mut V, book: &V, undo: bool) 
     if !s[to].is_array() {
         s[to] = json!([]);
     }
-    s[to].as_array_mut().unwrap().push(current);
+    if let Some(list) = s[to].as_array_mut() {
+        list.push(current);
+        while list.len() > MAX_UNDO_DEPTH {
+            list.remove(0);
+        }
+    }
     copy_layout(s, &old);
     Ok(json!({"restoredLayout": rev}))
 }

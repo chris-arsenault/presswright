@@ -38,6 +38,10 @@ export type WorkerInput = {
   fetchAssets: (keys: string[], variant: "art" | "proxy" | "font") => Promise<void>;
 };
 
+let cachedFontKey = "";
+let cachedBuiltins: Buffer[] | null = null;
+let cachedBytes: Buffer[] = [];
+
 export async function executeWorkerOp(input: WorkerInput): Promise<any> {
   const { op, book, state: s, args: a, root: job, resourceDir, fetchAssets } = input;
   const customFonts = [...new Set<string>([...(book.fonts || []), ...(s.fonts || [])])];
@@ -45,16 +49,27 @@ export async function executeWorkerOp(input: WorkerInput): Promise<any> {
   if (customFonts.length) {
     await fetchAssets(customFonts, "font");
   }
-  const bytes = [...names, ...customFonts].map((n) => {
-    if (!/^[a-z0-9_. -]+\.(ttf|otf)$/i.test(n)) {
-      throw Error("Invalid font filename");
-    }
-    const fontPath = names.includes(n)
-      ? path.join(resourceDir, "public", n)
-      : path.join(job, "font", n);
-    return fs.readFileSync(fontPath);
-  });
-  init(bytes.map((b) => new Uint8Array(b).buffer));
+  if (!cachedBuiltins) {
+    cachedBuiltins = names.map((n) => fs.readFileSync(path.join(resourceDir, "public", n)));
+  }
+  const fontKey = customFonts.length ? "" : resourceDir;
+  let bytes: Buffer[];
+  if (fontKey && fontKey === cachedFontKey && cachedBytes.length) {
+    bytes = cachedBytes;
+  } else {
+    bytes = [
+      ...cachedBuiltins,
+      ...customFonts.map((n) => {
+        if (!/^[a-z0-9_. -]+\.(ttf|otf)$/i.test(n)) {
+          throw Error("Invalid font filename");
+        }
+        return fs.readFileSync(path.join(job, "font", n));
+      }),
+    ];
+    init(bytes.map((b) => new Uint8Array(b).buffer));
+    cachedFontKey = fontKey;
+    cachedBytes = fontKey ? bytes : [];
+  }
   const base = randomUUID();
   const root = path.join(job, base);
   const ids: string[] = a.ids || (a.id ? [a.id] : s.orders[a.volume ?? 0]);

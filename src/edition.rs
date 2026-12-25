@@ -155,10 +155,33 @@ pub fn apply(s: &mut V, docs: &V, a: &V) -> Result<(), String> {
                             | "inkLimit"
                             | "blackText"
                             | "synonyms"
+                            | "paragraphStyles"
                     ) {
                         effective[k] = v.clone();
                     }
                 }
+            }
+            // Only track paragraphStyles actually referenced by this document.
+            let mut used_styles = serde_json::Map::new();
+            let referenced = design["parts"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(_, p)| p["style"].as_str())
+                .chain(
+                    d["parts"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|p| p["style"].as_str()),
+                );
+            for style_name in referenced {
+                if let Some(def) = state["settings"]["paragraphStyles"].get(style_name) {
+                    used_styles.insert(style_name.to_string(), def.clone());
+                }
+            }
+            if !used_styles.is_empty() {
+                effective["usedParagraphStyles"] = V::Object(used_styles);
             }
             effective
         };

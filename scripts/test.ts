@@ -310,3 +310,31 @@ const noteTest = compose(b.docs[key], {
 assert.ok(
   noteTest.flatMap((p) => p.issues).some((v) => v.includes("→ inline")),
 );
+import { lineRegions } from "../web/contour";
+const centered = { x: 80, y: 0, w: 60, h: 40, clearance: 0, contour: null };
+const dual = lineRegions(0, 220, 10, 12, [centered], 40);
+assert.equal(dual.length, 2);
+assert.equal(dual[0].w, 80);
+assert.equal(dual[1].w, 80);
+const italicProse = compose(
+  {
+    ...blocks,
+    parts: [
+      {
+        id: "emp",
+        body: "Chronicles of *extraordinary* ***counterintelligence*** expeditions across the glaciers.",
+      },
+    ],
+  },
+  {
+    ...s,
+    design: {
+      [key]: { parts: { emp: { hyphenate: true, dropLines: 2 } } },
+    },
+  },
+);
+const empOps = italicProse.flatMap((p) => p.ops).filter((o) => o.part_id === "emp");
+assert.ok(empOps.some((o) => o.font === 2));
+assert.ok(empOps.some((o) => o.font === 5));
+assert.ok(empOps.some((o) => o.size > 20), "Drop cap preserved alongside inline emphasis");
+console.log("Emphasis with drop cap, bold-italic, and multi-interval wrap passed");

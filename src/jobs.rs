@@ -91,8 +91,8 @@ pub async fn freeze(pool: &PgPool, uid: &str, a: &V, s: &V, source: &V) -> Res {
     let mut ends = HashSet::new();
     let mut masks = HashSet::new();
     let mut covers = HashSet::new();
-    let count = s["orders"].as_array().unwrap().len();
-    let rev = s["revision"].as_i64().unwrap();
+    let count = s["orders"].as_array().ok_or("Missing orders")?.len();
+    let rev = s["revision"].as_i64().ok_or("Missing revision")?;
     for job in a["ids"].as_array().ok_or("Supply output job IDs")? {
         let name = job.as_str().ok_or("Invalid job ID")?;
         let row = sqlx::query(
@@ -155,8 +155,8 @@ pub async fn freeze(pool: &PgPool, uid: &str, a: &V, s: &V, source: &V) -> Res {
     }
     if s["threads"]
         .as_array()
-        .unwrap()
-        .iter()
+        .into_iter()
+        .flatten()
         .any(|t| t["status"] == "open" || t["status"] == "ready")
     {
         return Err("Finish open reviews first".into());

@@ -14,9 +14,12 @@ use sqlx::{
     query, query_scalar,
     types::Json,
 };
+use std::collections::HashSet;
 use std::env;
 
 const RDS_CA_BUNDLE: &[u8] = include_bytes!("../certs/rds-global-bundle.pem");
+const MAX_CHECKPOINTS: i64 = 20;
+const MAX_RECEIPTS: i64 = 64;
 
 pub fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -54,9 +57,17 @@ pub async fn connect(lambda: bool) -> Result<PgPool> {
                 include_str!("../db/migrations/002.sql"),
                 include_str!("../db/migrations/003.sql"),
                 include_str!("../db/migrations/004.sql"),
+                include_str!("../db/migrations/005.sql"),
             ] {
                 sqlx::raw_sql(sql).execute(&mut *tx).await?;
             }
+        } else if !query_scalar::<_, bool>("SELECT to_regclass('pw_threads') IS NOT NULL")
+            .fetch_one(&mut *tx)
+            .await?
+        {
+            sqlx::raw_sql(include_str!("../db/migrations/005.sql"))
+                .execute(&mut *tx)
+                .await?;
         }
         tx.commit().await?;
         pool
@@ -69,11 +80,12 @@ pub async fn connect(lambda: bool) -> Result<PgPool> {
 
 pub async fn library(pool: &PgPool) -> Res {
     let rows = sqlx::query(
-        "SELECT p.id, p.title, p.head, r.stamp, jsonb_array_length(r.state->'orders'), \
-         (SELECT count(*) FROM jsonb_array_elements(r.state->'threads') t WHERE t->>'status' = 'open'), \
-         (SELECT count(*) FROM jsonb_array_elements(r.state->'threads') t WHERE t->>'status' = 'ready') \
-         FROM pw_publications p JOIN pw_revisions r ON (p.id, p.head) = (r.publication, r.rev) \
-         ORDER BY created_at DESC",
+        "SELECT p.id, p.title, p.head, p.stamp, jsonb_array_length(p.state->'orders'), \
+         (SELECT count(*) FROM pw_threads t WHERE t.publication = p.id AND t.status = 'open'), \
+         (SELECT count(*) FROM pw_threads t WHERE t.publication = p.id AND t.status = 'ready') \
+         FROM pw_publications p \
+         WHERE p.state IS NOT NULL \
+         ORDER BY p.created_at DESC",
     )
     .fetch_all(pool)
     .await
@@ -99,17 +111,19 @@ pub async fn create(pool: &PgPool, b: V) -> Res {
     let state = json!({
         "revision": 0,
         "design": {},
-        "threads": [],
         "templates": {},
         "settings": {},
         "orders": b["orders"],
+        "volumes": b["volumes"],
         "history": [],
         "proposals": {}
     });
     let mut tx = pool.begin().await.map_err(err)?;
-    query("INSERT INTO pw_publications(id, title) VALUES($1, $2)")
+    query("INSERT INTO pw_publications(id, title, head, stamp, state) VALUES($1, $2, 0, $3, $4)")
         .bind(&uid)
         .bind(title)
+        .bind(stamp)
+        .bind(Json(&state))
         .execute(&mut *tx)
         .await
         .map_err(err)?;
@@ -131,20 +145,103 @@ pub async fn create(pool: &PgPool, b: V) -> Res {
     Ok(json!({"publication": uid, "revision": 0}))
 }
 
-pub async fn read(pool: &PgPool, uid: &str, r: Option<u64>) -> Result<(V, V), String> {
-    let row = sqlx::query(
-        "SELECT b.manuscript, r.state FROM pw_publications p \
-         JOIN pw_revisions r ON r.publication = p.id AND r.rev = coalesce($2, p.head) \
-         JOIN pw_sources b ON (r.publication, r.stamp) = (b.publication, b.stamp) \
-         WHERE p.id = $1",
+pub async fn load_threads(pool: &PgPool, uid: &str) -> Result<Vec<V>, String> {
+    let rows = sqlx::query(
+        "SELECT finding, doc_id, status, round, target, current_target, original_proof, \
+         at_rev, last_reply, unresolved, replies \
+         FROM pw_threads WHERE publication = $1 ORDER BY created_at DESC",
     )
     .bind(uid)
-    .bind(r.map(|n| n as i64))
-    .fetch_optional(pool)
+    .fetch_all(pool)
     .await
-    .map_err(err)?
-    .ok_or("Publication or revision unavailable")?;
-    Ok((row.get::<Json<V>, _>(0).0, row.get::<Json<V>, _>(1).0))
+    .map_err(err)?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let mut obj = json!({
+                "finding": r.get::<String, _>(0),
+                "id": r.get::<String, _>(1),
+                "status": r.get::<String, _>(2),
+                "round": r.get::<Option<String>, _>(3),
+                "target": r.get::<Option<Json<V>>, _>(4).map(|x| x.0),
+                "originalProof": r.get::<Option<String>, _>(6),
+                "at": r.get::<i64, _>(7),
+                "last": r.get::<String, _>(8),
+                "replies": r.get::<Json<V>, _>(10).0
+            });
+            if let Some(ct) = r.get::<Option<Json<V>>, _>(5) {
+                obj["currentTarget"] = ct.0;
+            }
+            if let Some(u) = r.get::<Option<String>, _>(9) {
+                obj["unresolved"] = json!(u);
+            }
+            obj
+        })
+        .collect())
+}
+
+pub async fn read(pool: &PgPool, uid: &str, r: Option<u64>) -> Result<(V, V), String> {
+    let (book, mut state) = if let Some(rev) = r {
+        let row = sqlx::query(
+            "SELECT b.manuscript, r.state FROM pw_revisions r \
+             JOIN pw_sources b ON (r.publication, r.stamp) = (b.publication, b.stamp) \
+             WHERE r.publication = $1 AND r.rev = $2",
+        )
+        .bind(uid)
+        .bind(rev as i64)
+        .fetch_optional(pool)
+        .await
+        .map_err(err)?
+        .ok_or("Publication or revision unavailable")?;
+        (row.get::<Json<V>, _>(0).0, row.get::<Json<V>, _>(1).0)
+    } else {
+        let row = sqlx::query(
+            "SELECT b.manuscript, p.state FROM pw_publications p \
+             JOIN pw_sources b ON (p.id, p.stamp) = (b.publication, b.stamp) \
+             WHERE p.id = $1 AND p.state IS NOT NULL",
+        )
+        .bind(uid)
+        .fetch_optional(pool)
+        .await
+        .map_err(err)?
+        .ok_or("Publication or revision unavailable")?;
+        (row.get::<Json<V>, _>(0).0, row.get::<Json<V>, _>(1).0)
+    };
+    state["threads"] = json!(load_threads(pool, uid).await?);
+    Ok((book, state))
+}
+
+fn strip_transient(s: &V) -> V {
+    let mut clean = s.clone();
+    if let Some(obj) = clean.as_object_mut() {
+        obj.remove("threads");
+        obj.remove("receipts");
+        obj.remove("receiptOrder");
+    }
+    clean
+}
+
+fn protected_revisions(s: &V, head: i64) -> Vec<i64> {
+    let mut keep = HashSet::new();
+    keep.insert(head);
+    for key_name in ["undo", "redo"] {
+        for rev in s[key_name].as_array().into_iter().flatten() {
+            if let Some(n) = rev.as_i64() {
+                keep.insert(n);
+            }
+        }
+    }
+    for (_, alt) in s["alternatives"].as_object().into_iter().flatten() {
+        if let Some(base) = alt["base"].as_i64() {
+            keep.insert(base);
+        }
+    }
+    for (_, rel) in s["releases"].as_object().into_iter().flatten() {
+        if let Some(rev) = rel["revision"].as_i64() {
+            keep.insert(rev);
+        }
+    }
+    keep.into_iter().collect()
 }
 
 pub async fn save(
@@ -157,19 +254,11 @@ pub async fn save(
 ) -> Result<(), String> {
     let mut tx = pool.begin().await.map_err(err)?;
     let rev = previous as i64;
+    let next_rev = rev + 1;
     let stamp = key(b, "sha")?;
     let title = key(b, "title")?;
-    let updated =
-        query("UPDATE pw_publications SET head = head + 1, title = $3 WHERE id = $1 AND head = $2")
-            .bind(uid)
-            .bind(rev)
-            .bind(title)
-            .execute(&mut *tx)
-            .await
-            .map_err(err)?;
-    if updated.rows_affected() != 1 {
-        return Err("Stale edition. Refresh and retry.".into());
-    }
+    let persisted = strip_transient(s);
+
     if source_changed {
         let inserted = query("INSERT INTO pw_sources VALUES($1, $2, $3) ON CONFLICT DO NOTHING")
             .bind(uid)
@@ -192,15 +281,252 @@ pub async fn save(
             }
         }
     }
+
+    let updated = query(
+        "UPDATE pw_publications SET head = $2, title = $3, stamp = $4, state = $5 \
+         WHERE id = $1 AND head = $6",
+    )
+    .bind(uid)
+    .bind(next_rev)
+    .bind(title)
+    .bind(stamp)
+    .bind(Json(&persisted))
+    .bind(rev)
+    .execute(&mut *tx)
+    .await
+    .map_err(err)?;
+    if updated.rows_affected() != 1 {
+        return Err("Stale edition. Refresh and retry.".into());
+    }
+
     query("INSERT INTO pw_revisions(publication, rev, stamp, state) VALUES($1, $2, $3, $4)")
         .bind(uid)
-        .bind(rev + 1)
+        .bind(next_rev)
         .bind(stamp)
-        .bind(Json(s))
+        .bind(Json(&persisted))
         .execute(&mut *tx)
         .await
         .map_err(err)?;
+
+    if source_changed {
+        for t in s["threads"].as_array().into_iter().flatten() {
+            if let Some(finding) = t["finding"].as_str() {
+                let ct = t.get("currentTarget").filter(|v| !v.is_null()).cloned();
+                let unresolved = t["unresolved"].as_str().map(str::to_owned);
+                query(
+                    "UPDATE pw_threads SET current_target = $2, unresolved = $3, updated_at = now() \
+                     WHERE publication = $1 AND finding = $4",
+                )
+                .bind(uid)
+                .bind(ct.map(Json))
+                .bind(unresolved)
+                .bind(finding)
+                .execute(&mut *tx)
+                .await
+                .map_err(err)?;
+            }
+        }
+    }
+
+    // Prune unreferenced old checkpoints beyond the bounded window so revisions never grow endlessly.
+    let keep = protected_revisions(&persisted, next_rev);
+    query(
+        "DELETE FROM pw_revisions r \
+         WHERE r.publication = $1 \
+           AND NOT (r.rev = ANY($2)) \
+           AND r.rev NOT IN ( \
+             SELECT rev FROM pw_revisions WHERE publication = $1 ORDER BY rev DESC LIMIT $3 \
+           ) \
+           AND NOT EXISTS (SELECT 1 FROM pw_jobs j WHERE j.publication = r.publication AND j.rev = r.rev) \
+           AND NOT EXISTS (SELECT 1 FROM pw_proofs p WHERE p.publication = r.publication AND p.rev = r.rev)",
+    )
+    .bind(uid)
+    .bind(&keep)
+    .bind(MAX_CHECKPOINTS)
+    .execute(&mut *tx)
+    .await
+    .map_err(err)?;
+
     tx.commit().await.map_err(err)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn create_thread(
+    pool: &PgPool,
+    uid: &str,
+    doc_id: &str,
+    rev: i64,
+    round: Option<&str>,
+    target: &V,
+    original_proof: Option<&str>,
+    author: &str,
+    body: &str,
+) -> Res {
+    let finding = id();
+    let last = id();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(err)?
+        .as_millis() as u64;
+    let replies = json!([{
+        "id": last,
+        "timestamp": now,
+        "author": author,
+        "body": body,
+        "proof": V::Null,
+        "change": V::Null,
+        "status": "open",
+        "at": rev
+    }]);
+    query(
+        "INSERT INTO pw_threads \
+         (finding, publication, doc_id, status, round, target, original_proof, at_rev, last_reply, replies) \
+         VALUES($1, $2, $3, 'open', $4, $5, $6, $7, $8, $9)",
+    )
+    .bind(&finding)
+    .bind(uid)
+    .bind(doc_id)
+    .bind(round)
+    .bind((!target.is_null()).then_some(Json(target)))
+    .bind(original_proof)
+    .bind(rev)
+    .bind(&last)
+    .bind(Json(&replies))
+    .execute(pool)
+    .await
+    .map_err(err)?;
+    Ok(json!({
+        "publication": uid,
+        "revision": rev,
+        "finding": finding,
+        "last": last
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn reply_thread(
+    pool: &PgPool,
+    uid: &str,
+    finding: &str,
+    expected_last: &str,
+    status: &str,
+    author: &str,
+    body: &str,
+    proof: &V,
+    change: &V,
+    rev: i64,
+) -> Res {
+    if !["resolved", "ready", "rejected", "open"].contains(&status) {
+        return Err("Invalid status".into());
+    }
+    let last = id();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(err)?
+        .as_millis() as u64;
+    let entry = json!([{
+        "id": last,
+        "timestamp": now,
+        "author": author,
+        "body": body,
+        "proof": proof,
+        "change": change,
+        "status": status,
+        "at": rev
+    }]);
+    let exists: bool = query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pw_threads WHERE publication = $1 AND finding = $2)",
+    )
+    .bind(uid)
+    .bind(finding)
+    .fetch_one(pool)
+    .await
+    .map_err(err)?;
+    if !exists {
+        return Err("Unknown finding".into());
+    }
+    let res = query(
+        "UPDATE pw_threads \
+         SET status = $3, last_reply = $4, replies = replies || $5::jsonb, updated_at = now() \
+         WHERE publication = $1 AND finding = $2 AND last_reply = $6",
+    )
+    .bind(uid)
+    .bind(finding)
+    .bind(status)
+    .bind(&last)
+    .bind(Json(&entry))
+    .bind(expected_last)
+    .execute(pool)
+    .await
+    .map_err(err)?;
+    if res.rows_affected() != 1 {
+        return Err("New reply. Read the thread again.".into());
+    }
+    Ok(json!({
+        "publication": uid,
+        "revision": rev,
+        "finding": finding,
+        "last": last
+    }))
+}
+
+pub async fn lookup_receipt(
+    pool: &PgPool,
+    uid: &str,
+    token: &str,
+    op: &str,
+    digest: &str,
+) -> Result<Option<V>, String> {
+    let row = sqlx::query(
+        "SELECT operation, digest, result FROM pw_receipts WHERE publication = $1 AND token = $2",
+    )
+    .bind(uid)
+    .bind(token)
+    .fetch_optional(pool)
+    .await
+    .map_err(err)?;
+    let Some(row) = row else { return Ok(None) };
+    let saved_op: String = row.get(0);
+    let saved_digest: String = row.get(1);
+    if saved_op != op || saved_digest != digest {
+        return Err("Operation key reused for different request".into());
+    }
+    Ok(Some(row.get::<Json<V>, _>(2).0))
+}
+
+pub async fn save_receipt(
+    pool: &PgPool,
+    uid: &str,
+    token: &str,
+    op: &str,
+    digest: &str,
+    result: &V,
+) -> Result<(), String> {
+    query(
+        "INSERT INTO pw_receipts(publication, token, operation, digest, result) \
+         VALUES($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
+    )
+    .bind(uid)
+    .bind(token)
+    .bind(op)
+    .bind(digest)
+    .bind(Json(result))
+    .execute(pool)
+    .await
+    .map_err(err)?;
+    query(
+        "DELETE FROM pw_receipts \
+         WHERE publication = $1 \
+           AND token NOT IN ( \
+             SELECT token FROM pw_receipts WHERE publication = $1 ORDER BY created_at DESC LIMIT $2 \
+           )",
+    )
+    .bind(uid)
+    .bind(MAX_RECEIPTS)
+    .execute(pool)
+    .await
+    .map_err(err)?;
+    Ok(())
 }
 
 pub async fn ingest_asset(

@@ -96,16 +96,42 @@ async function storeProof(uid: string, rev: number, filename: string, data: Buff
 }
 
 async function readRevision(uid: string, rev?: number | null) {
-  const res = await getPool().query(
-    "SELECT b.manuscript, r.state FROM pw_publications p " +
-      "JOIN pw_revisions r ON r.publication = p.id AND r.rev = coalesce($2, p.head) " +
-      "JOIN pw_sources b ON (r.publication, r.stamp) = (b.publication, b.stamp) " +
-      "WHERE p.id = $1",
-    [uid, rev ?? null],
-  );
+  const res =
+    rev != null
+      ? await getPool().query(
+          "SELECT b.manuscript, r.state FROM pw_revisions r " +
+            "JOIN pw_sources b ON (r.publication, r.stamp) = (b.publication, b.stamp) " +
+            "WHERE r.publication = $1 AND r.rev = $2",
+          [uid, rev],
+        )
+      : await getPool().query(
+          "SELECT b.manuscript, p.state FROM pw_publications p " +
+            "JOIN pw_sources b ON (p.id, p.stamp) = (b.publication, b.stamp) " +
+            "WHERE p.id = $1 AND p.state IS NOT NULL",
+          [uid],
+        );
   if (!res.rows.length) throw Error("Publication or revision unavailable");
   const book = res.rows[0].manuscript;
   const state = res.rows[0].state;
+  const threadsRes = await getPool().query(
+    "SELECT finding, doc_id, status, round, target, current_target, original_proof, " +
+      "at_rev, last_reply, unresolved, replies " +
+      "FROM pw_threads WHERE publication = $1 ORDER BY created_at DESC",
+    [uid],
+  );
+  state.threads = threadsRes.rows.map((r: any) => ({
+    finding: r.finding,
+    id: r.doc_id,
+    status: r.status,
+    round: r.round,
+    target: r.target,
+    ...(r.current_target ? { currentTarget: r.current_target } : {}),
+    originalProof: r.original_proof,
+    at: Number(r.at_rev),
+    last: r.last_reply,
+    ...(r.unresolved ? { unresolved: r.unresolved } : {}),
+    replies: r.replies,
+  }));
   if (!state.volumes) state.volumes = book.volumes;
   return { book, state };
 }

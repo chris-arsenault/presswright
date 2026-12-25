@@ -69,12 +69,13 @@ export function blocked(
     frame.x + frame.w * Math.max(...xs) + (frame.offsets?.right ?? gap),
   ];
 }
-export function lineRegion(
+export function lineRegions(
   left: number,
   right: number,
   top: number,
   height: number,
   frames: any[],
+  minWidth = 48,
 ) {
   let intervals = [[left, right]];
   for (const frame of frames) {
@@ -89,6 +90,18 @@ export function lineRegion(
       ].filter(([l, r]) => r > l);
     });
   }
-  const best = intervals.sort(([a, b], [c, d]) => d - c - (b - a))[0];
-  return best ? { x: best[0], w: best[1] - best[0] } : { x: left, w: 0 };
+  return intervals
+    .map(([a, b]) => ({ x: a, w: b - a }))
+    .filter((seg) => seg.w >= minWidth);
+}
+export function lineRegion(
+  left: number,
+  right: number,
+  top: number,
+  height: number,
+  frames: any[],
+) {
+  const all = lineRegions(left, right, top, height, frames, 0.01);
+  const best = all.sort((a, b) => b.w - a.w)[0];
+  return best || { x: left, w: 0 };
 }

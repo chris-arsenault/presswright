@@ -8,7 +8,7 @@ use axum::{
     routing::{get, post},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use presswright::{Res, edition, id, key, merge, normalize_package, valid_name, yarnomancy};
+use presswright::{Res, edition, id, key, mcp, merge, normalize_package, valid_name, yarnomancy};
 use serde::Deserialize;
 use serde_json::{Value as V, json};
 use sha2::{Digest, Sha256};
@@ -49,309 +49,6 @@ fn ahara_account(req: &Request) -> Option<String> {
             .unwrap_or(sub)
             .to_owned(),
     )
-}
-
-fn catalog() -> V {
-    let mut tools = vec![];
-    for (name, desc, required) in [
-        (
-            "studio",
-            "Open here. Edition revision, counts, settings and volumes.",
-            "",
-        ),
-        (
-            "list_documents",
-            "Read ordered summaries. Optional volume 0 or 1 and query.",
-            "",
-        ),
-        (
-            "read_document",
-            "Source, notes, slots and effective design inputs.",
-            "id",
-        ),
-        (
-            "read_review_findings",
-            "Threads across accessible publications. Filter by publication, volume, finding, status, id and round.",
-            "",
-        ),
-        (
-            "comment_on_layout",
-            "Comment on edition or id. target may hold part, through, slot, note, region percentages, quote and proof.",
-            "expected body",
-        ),
-        (
-            "reply_to_finding",
-            "Answer with latest last token and status open, ready, resolved or rejected. Optional proof URL.",
-            "finding last body status",
-        ),
-        (
-            "read_layout",
-            "Resolved page commands with source IDs. page is zero based.",
-            "id",
-        ),
-        (
-            "render_spread",
-            "Render a spread to a PNG. page is zero based. Returns image and proof URL.",
-            "id",
-        ),
-        (
-            "render_contact_sheet",
-            "Preview document openers. Supply ids, up to 16.",
-            "ids",
-        ),
-        (
-            "preflight",
-            "Inspect layout issues. Optional id or volume.",
-            "",
-        ),
-        (
-            "apply_change_set",
-            "Atomic changes array of {id,patch} or {id,before} moves. Optional settings and templates patches. See read_document. preview returns draft without writing.",
-            "expected",
-        ),
-        (
-            "restore_document",
-            "Restore saved local design from revision.",
-            "expected id revision",
-        ),
-        (
-            "export_edition",
-            "Export id, ids or volume. format pdf, x4, x1a, idml, handoff or archive.",
-            "format",
-        ),
-        (
-            "stage_copyfit",
-            "Store proposal against source part without changing prose.",
-            "expected id part body",
-        ),
-        (
-            "sync_manuscript",
-            "Use configured Yarnomancy API. action pull or push, proposal ID for push.",
-            "expected action",
-        ),
-        (
-            "create_publication",
-            "Create a new edition from a supplied versioned manuscript package or a configured Yarnomancy edition. Supply package or edition.",
-            "",
-        ),
-        (
-            "list_assets",
-            "List uploaded asset IDs, formats and renditions in this publication.",
-            "",
-        ),
-        (
-            "preview_copyfit",
-            "Preview new passage wording in every matching source binding without saving. Returns the selected proof and affected occurrences.",
-            "id part body",
-        ),
-        (
-            "compare_composition",
-            "Compare a work before and after a change set. Returns two proofs with folios and downstream extent delta.",
-            "expected id",
-        ),
-        (
-            "discard_copyfit",
-            "Withdraw an unsubmitted proposal.",
-            "expected proposal",
-        ),
-        (
-            "read_assignment",
-            "Inspect current work, neighbors, unclosed directions, detached bindings and revision before editing.",
-            "id",
-        ),
-        (
-            "preview_change_set",
-            "Render changes without saving. Supply the same changes, orders, templates or settings as apply_change_set and a focus id.",
-            "expected id",
-        ),
-        (
-            "audition_art",
-            "Render up to twelve candidate assets in the same frame. Pass slot or omit for opener.",
-            "id assets",
-        ),
-        (
-            "refresh_package",
-            "Compare a versioned package to the current source, or apply with preview false. Keeps customized print order.",
-            "expected package",
-        ),
-        (
-            "resolve_binding",
-            "Acknowledge one reconciliation key after inspecting the repaired binding.",
-            "expected binding",
-        ),
-        (
-            "register_font",
-            "Register an uploaded font asset.",
-            "expected asset",
-        ),
-        (
-            "fetch_art",
-            "Fetch one referenced asset through the configured Yarnomancy API.",
-            "asset",
-        ),
-        (
-            "queue_export",
-            "Queue a revision-pinned production job. Inspect it with read_jobs.",
-            "expected format",
-        ),
-        (
-            "read_jobs",
-            "Inspect production jobs and download receipts.",
-            "",
-        ),
-        (
-            "create_alternative",
-            "Branch the print design at expected. Optionally include initial changes. Returns alternative ID.",
-            "expected label",
-        ),
-        (
-            "edit_alternative",
-            "Append an atomic layout change to an alternative, preserving the active design.",
-            "expected alternative",
-        ),
-        (
-            "rebase_alternative",
-            "Replay the alternative on the current layout. Inspect impact before accepting.",
-            "expected alternative",
-        ),
-        (
-            "accept_alternative",
-            "Commit alternative as one undoable layout change if the base design still matches.",
-            "expected alternative",
-        ),
-        (
-            "discard_alternative",
-            "Close an alternative without applying it.",
-            "expected alternative",
-        ),
-        (
-            "list_alternatives",
-            "Saved print design branches and their edits.",
-            "",
-        ),
-        (
-            "layout_impact",
-            "Compare physical pages in a saved alternative or proposed changes against the active edition. Optional volume.",
-            "expected",
-        ),
-        (
-            "undo_layout",
-            "Undo last layout change without rewinding discussion or source.",
-            "expected",
-        ),
-        (
-            "redo_layout",
-            "Reapply the most recently undone layout edit.",
-            "expected",
-        ),
-        (
-            "inspect_typography",
-            "Font names, hashes, embedding flags, axes, OpenType tags and positioned glyphs. Optional part or sample body.",
-            "id",
-        ),
-        (
-            "inspect_bindings",
-            "Find ambiguous or unmatched image and annotation anchors in id or volume. Returns suggested part IDs. Repair with placements.{slot}.anchorPart or notes.{note}.anchorPart.",
-            "",
-        ),
-        (
-            "freeze_release",
-            "Record supplier label and validation evidence body for a set of completed PDF/X job ids.",
-            "expected ids label body",
-        ),
-        (
-            "inspect_output",
-            "Rasterize an actual completed job PDF. Supply job, zero based page and action color, gray, proof or separations.",
-            "job",
-        ),
-        (
-            "read_edition",
-            "Active orders, templates, overrides, review and production settings.",
-            "",
-        ),
-        (
-            "configure_edition",
-            "Apply settings, optionally preview.",
-            "expected settings",
-        ),
-        (
-            "define_template",
-            "Merge named templates.",
-            "expected templates",
-        ),
-        (
-            "define_style",
-            "Save a named paragraph style. Supply label and patch.",
-            "expected label patch",
-        ),
-        (
-            "move_occurrence",
-            "Supply before (omit for end) and optional destination volume.",
-            "expected id",
-        ),
-        (
-            "apply_template",
-            "Use named template label on occurrence.",
-            "expected id label",
-        ),
-        (
-            "place_note",
-            "Merge patch for note.",
-            "expected id note patch",
-        ),
-        (
-            "select_artwork",
-            "Choose asset for slot, default lead.",
-            "expected id asset",
-        ),
-        (
-            "edit_container",
-            "Replace nested layer by layer ID with patch fields.",
-            "expected id layer patch",
-        ),
-        (
-            "rank_templates",
-            "Compose and score named template candidates in assets, respecting prominence and adjacent works.",
-            "id assets",
-        ),
-        (
-            "propose_source",
-            "Record a pending upstream request. action is note, artwork or sequence. No upstream write.",
-            "expected action body",
-        ),
-        ("read_history", "Recent revisions and labels.", ""),
-    ] {
-        let mut props =
-            json!({"publication": {"type": "string", "description": "Publication ID from studio"}});
-        if matches!(name, "create_publication" | "refresh_package") {
-            props["package"] = json!({"type": "object"});
-            props["edition"] = json!({"type": "string"});
-        }
-        let mut fields = required.split_whitespace().collect::<Vec<_>>();
-        if !matches!(
-            name,
-            "create_publication" | "studio" | "read_review_findings"
-        ) {
-            fields.push("publication");
-        }
-        for k in "id stamp job layer note before operationKey change body status author quote query alternative binding component asset slot part finding last round format action proposal label proof".split_whitespace() {
-            props[k] = json!({"type": "string"});
-        }
-        for k in ["volume", "expected", "revision", "page"] {
-            props[k] = json!({"type": "integer"});
-        }
-        for k in ["settings", "templates", "target", "patch"] {
-            props[k] = json!({"type": "object"});
-        }
-        props["orders"] =
-            json!({"type": "array", "items": {"type": "array", "items": {"type": "string"}}});
-        for k in ["changes", "ids", "assets", "volumes"] {
-            props[k] = json!({"type": "array", "items": {"type": if k != "changes" { "string" } else { "object" }}});
-        }
-        props["preview"] = json!({"type": "boolean"});
-        tools.push(json!({"name": name, "description": desc, "inputSchema": {"type": "object", "properties": props, "required": fields}}));
-    }
-    json!(tools)
 }
 
 fn args_digest(op: &str, a: &V) -> String {
@@ -408,9 +105,13 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
     }
     if op == "read_review_findings" {
         let rows = sqlx::query(
-            "SELECT p.id, r.state FROM pw_publications p \
-             JOIN pw_revisions r ON (p.id, p.head) = (r.publication, r.rev) \
-             WHERE ($1::text IS NULL OR p.id = $1)",
+            "SELECT t.publication, p.head, p.state->'orders', t.finding, t.doc_id, t.status, \
+             t.round, t.target, t.current_target, t.original_proof, t.at_rev, t.last_reply, \
+             t.unresolved, t.replies \
+             FROM pw_threads t \
+             JOIN pw_publications p ON p.id = t.publication \
+             WHERE ($1::text IS NULL OR t.publication = $1) \
+             ORDER BY t.created_at DESC",
         )
         .bind(a["publication"].as_str())
         .fetch_all(&app.pool)
@@ -418,25 +119,44 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
         .map_err(store::err)?;
         let mut items = vec![];
         for row in rows {
-            let state: V = row.get::<SqlJson<V>, _>(1).0;
-            for t in state["threads"].as_array().into_iter().flatten() {
-                let vol = state["orders"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .position(|v| v.as_array().unwrap().contains(&t["id"]))
-                    .or_else(|| t["target"]["volume"].as_u64().map(|v| v as usize));
-                if ["status", "id", "round", "finding"]
-                    .iter()
-                    .all(|p| a[*p].is_null() || a[*p] == t[*p])
-                    && (a["volume"].is_null() || a["volume"] == json!(vol))
-                {
-                    let mut x = t.clone();
-                    x["publication"] = json!(row.get::<String, _>(0));
-                    x["volume"] = json!(vol);
-                    x["revision"] = state["revision"].clone();
-                    items.push(x);
-                }
+            let pub_id: String = row.get(0);
+            let rev: i64 = row.get(1);
+            let orders: V = row.get::<SqlJson<V>, _>(2).0;
+            let doc_id: String = row.get(4);
+            let target: Option<V> = row.get::<Option<SqlJson<V>>, _>(7).map(|x| x.0);
+            let mut t = json!({
+                "finding": row.get::<String, _>(3),
+                "id": doc_id,
+                "status": row.get::<String, _>(5),
+                "round": row.get::<Option<String>, _>(6),
+                "target": target,
+                "originalProof": row.get::<Option<String>, _>(9),
+                "at": row.get::<i64, _>(10),
+                "last": row.get::<String, _>(11),
+                "replies": row.get::<SqlJson<V>, _>(13).0
+            });
+            if let Some(ct) = row.get::<Option<SqlJson<V>>, _>(8) {
+                t["currentTarget"] = ct.0;
+            }
+            if let Some(u) = row.get::<Option<String>, _>(12) {
+                t["unresolved"] = json!(u);
+            }
+            let vol = orders
+                .as_array()
+                .and_then(|arr| {
+                    arr.iter()
+                        .position(|v| v.as_array().is_some_and(|list| list.contains(&t["id"])))
+                })
+                .or_else(|| t["target"]["volume"].as_u64().map(|v| v as usize));
+            if ["status", "id", "round", "finding"]
+                .iter()
+                .all(|p| a[*p].is_null() || a[*p] == t[*p])
+                && (a["volume"].is_null() || a["volume"] == json!(vol))
+            {
+                t["publication"] = json!(pub_id);
+                t["volume"] = json!(vol);
+                t["revision"] = json!(rev);
+                items.push(t);
             }
         }
         return Ok(json!(items));
@@ -504,23 +224,26 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
     }
     if matches!(op, "studio" | "state" | "read_history") {
         let r = sqlx::query(
-            "SELECT p.title, r.stamp, r.state, b.manuscript->'volumes' FROM pw_publications p \
-             JOIN pw_revisions r ON (r.publication, r.rev) = (p.id, p.head) \
-             JOIN pw_sources b ON (b.publication, b.stamp) = (r.publication, r.stamp) \
-             WHERE p.id = $1",
+            "SELECT p.title, p.stamp, p.state, b.manuscript->'volumes', \
+             (SELECT count(*) FROM pw_threads t WHERE t.publication = p.id AND t.status = 'open'), \
+             (SELECT count(*) FROM pw_threads t WHERE t.publication = p.id AND t.status = 'ready') \
+             FROM pw_publications p \
+             JOIN pw_sources b ON (b.publication, b.stamp) = (p.id, p.stamp) \
+             WHERE p.id = $1 AND p.state IS NOT NULL",
         )
         .bind(uid)
         .fetch_optional(&app.pool)
         .await
         .map_err(store::err)?
         .ok_or("Unknown publication")?;
-        let s: V = r.get::<SqlJson<V>, _>(2).0;
+        let mut s: V = r.get::<SqlJson<V>, _>(2).0;
         let labels = if s["volumes"].is_array() {
             s["volumes"].clone()
         } else {
             r.get::<SqlJson<V>, _>(3).0
         };
         if op == "state" {
+            s["threads"] = json!(store::load_threads(&app.pool, uid).await?);
             return Ok(s);
         }
         if op == "read_history" {
@@ -535,8 +258,8 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
             "revision": s["revision"],
             "settings": s["settings"],
             "proposals": s["proposals"],
-            "ready": s["threads"].as_array().unwrap().iter().filter(|t| t["status"] == "ready").count(),
-            "open": s["threads"].as_array().unwrap().iter().filter(|t| t["status"] == "open").count()
+            "open": r.get::<i64, _>(4),
+            "ready": r.get::<i64, _>(5)
         }));
     }
     let read_rev = if matches!(
@@ -556,7 +279,7 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
     if s["volumes"].is_null() {
         s["volumes"] = source["volumes"].clone();
     }
-    let rev = s["revision"].as_u64().unwrap();
+    let rev = s["revision"].as_u64().ok_or("Corrupt edition revision")?;
     if op == "list_alternatives" {
         return Ok(json!({"revision": rev, "alternatives": s["alternatives"]}));
     }
@@ -589,13 +312,14 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
     match op {
         "fetch_art" => {
             let asset = key(&a, "asset")?;
-            if !valid_name(asset)
-                || !docs
-                    .as_object()
-                    .unwrap()
-                    .values()
-                    .any(|d| d["art"].as_array().unwrap().contains(&a["asset"]))
-            {
+            let known_art = docs.as_object().is_some_and(|map| {
+                map.values().any(|d| {
+                    d["art"]
+                        .as_array()
+                        .is_some_and(|list| list.contains(&a["asset"]))
+                })
+            });
+            if !valid_name(asset) || !known_art {
                 return Err("Unknown source artwork".into());
             }
             let _ = key(&source, "edition")?;
@@ -630,16 +354,20 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
                 .or(docs[k]["page_id"].as_str())
                 .map(String::from);
             let mut affected = vec![];
-            for (doc_id, doc) in source["docs"].as_object_mut().unwrap() {
-                let same_page = page.is_some() && doc["page_id"] == json!(page);
-                for p in doc["parts"].as_array_mut().unwrap() {
-                    if p["id"] == part
-                        && (doc_id == k
-                            || same_page
-                            || (page.is_some() && p["page_id"] == json!(page)))
-                    {
-                        p["body"] = json!(body);
-                        affected.push(doc_id.clone());
+            if let Some(map) = source["docs"].as_object_mut() {
+                for (doc_id, doc) in map {
+                    let same_page = page.is_some() && doc["page_id"] == json!(page);
+                    if let Some(parts) = doc["parts"].as_array_mut() {
+                        for p in parts {
+                            if p["id"] == part
+                                && (doc_id == k
+                                    || same_page
+                                    || (page.is_some() && p["page_id"] == json!(page)))
+                            {
+                                p["body"] = json!(body);
+                                affected.push(doc_id.clone());
+                            }
+                        }
                     }
                 }
             }
@@ -655,25 +383,28 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
             let k = key(&a, "id")?;
             let list = s["orders"]
                 .as_array()
-                .unwrap()
-                .iter()
-                .find_map(|l| l.as_array().filter(|v| v.contains(&a["id"])))
+                .and_then(|orders| {
+                    orders
+                        .iter()
+                        .find_map(|l| l.as_array().filter(|v| v.contains(&a["id"])))
+                })
                 .ok_or("Unknown work")?;
-            let pos = list.iter().position(|x| x == k).unwrap();
-            let threads = s["threads"]
+            let pos = list.iter().position(|x| x == k).ok_or("Unknown work")?;
+            let threads: Vec<&V> = s["threads"]
                 .as_array()
-                .unwrap()
-                .iter()
+                .into_iter()
+                .flatten()
                 .filter(|x| {
                     (x["id"] == k || x["id"] == "")
                         && (x["status"] == "open" || x["status"] == "ready")
                 })
-                .collect::<Vec<_>>();
+                .collect();
+            let kind = docs[k]["kind"].as_str().unwrap_or("prose");
             return Ok(json!({
                 "revision": rev,
                 "stamp": source["sha"],
                 "design": s["design"][k],
-                "template": s["templates"][docs[k]["kind"].as_str().unwrap()],
+                "template": s["templates"][kind],
                 "before": pos.checked_sub(1).and_then(|i| list.get(i)),
                 "after": list.get(pos + 1),
                 "threads": threads,
@@ -685,28 +416,27 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
         "book" => return Ok(source),
         "list_documents" => {
             let mut r = vec![];
-            for vol in 0..s["orders"].as_array().unwrap().len() {
+            let orders = s["orders"].as_array().ok_or("Missing orders")?;
+            let needle = a["query"].as_str().unwrap_or("").to_lowercase();
+            for (vol, list) in orders.iter().enumerate() {
                 if !a["volume"].is_null() && a["volume"] != vol {
                     continue;
                 }
-                for x in s["orders"][vol].as_array().unwrap() {
-                    let d = &docs[x.as_str().unwrap()];
-                    if d["title"]
-                        .as_str()
-                        .unwrap()
-                        .to_lowercase()
-                        .contains(&a["query"].as_str().unwrap_or("").to_lowercase())
-                    {
+                for x in list.as_array().into_iter().flatten() {
+                    let Some(doc_id) = x.as_str() else { continue };
+                    let d = &docs[doc_id];
+                    let title = d["title"].as_str().unwrap_or("");
+                    if title.to_lowercase().contains(&needle) {
                         r.push(json!({
                             "id": x,
                             "title": d["title"],
                             "volume": vol,
                             "group": d["group"],
                             "kind": d["kind"],
-                            "locked": s["design"][x.as_str().unwrap()]["locked"],
-                            "review": s["design"][x.as_str().unwrap()]["review"],
-                            "notes": d["notes"].as_array().unwrap().len(),
-                            "slots": d["slots"].as_array().unwrap().len()
+                            "locked": s["design"][doc_id]["locked"],
+                            "review": s["design"][doc_id]["review"],
+                            "notes": d["notes"].as_array().map_or(0, Vec::len),
+                            "slots": d["slots"].as_array().map_or(0, Vec::len)
                         }));
                     }
                 }
@@ -719,8 +449,7 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
                 "design": s["design"][k],
                 "settings": s["settings"],
                 "templates": s["templates"],
-                "revision": rev,
-                "fields": "font, size, leading, margin, paper, ink, background, template, notes.{noteId}.mode (margin, facing, end, inline, overlay, free, foot, hidden), start (any, continuous, recto, verso), align, grid, indent, gap, extent, placements.{slot}.{wrap,anchorPart,contour,clearance}, normalized contour xy pairs, features, axes, frame.{assetId} or slotFrames.{slotId}.{assetId} with zoom,x,y,hue,brightness,contrast,saturate, image, wrap, height, parts.{partId}.{size,align,tracking,letters}, layers[], locked"
+                "revision": rev
             }));
         }
         "rank_templates"
@@ -739,37 +468,87 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
         }
         _ => {}
     }
+
     let token = a["operationKey"].as_str().unwrap_or("").to_owned();
     let digest = args_digest(op, &a);
-    if !token.is_empty() && !s["receipts"][&token].is_null() {
-        let saved = &s["receipts"][&token];
-        let matches = saved["digest"].as_str() == Some(digest.as_str())
-            || (saved["args"] == a && saved["operation"] == op);
-        if !matches {
-            return Err("Operation key reused for different request".into());
+    if !token.is_empty()
+        && let Some(cached) = store::lookup_receipt(&app.pool, uid, &token, op, &digest).await?
+    {
+        return Ok(cached);
+    }
+
+    // Comments and replies live in pw_threads and never duplicate layout checkpoints.
+    if op == "comment_on_layout" {
+        if a["target"]["region"].is_array() {
+            let coords = a["target"]["region"].as_array().ok_or("Invalid region")?;
+            if coords.len() != 4
+                || coords
+                    .iter()
+                    .any(|n| n.as_f64().is_none_or(|v| !(0.0..=100.0).contains(&v)))
+            {
+                return Err("Region must contain four page percentages".into());
+            }
         }
-        return Ok(saved["result"].clone());
-    }
-    if op != "reply_to_finding" && a["expected"] != rev {
-        return Err(format!("Edition changed. Refresh revision {rev}"));
-    }
-    let mut original_proof = V::Null;
-    if op == "comment_on_layout" && !k.is_empty() {
-        let target = &a["target"];
-        let reviewed = if let Some(branch) = target["alternative"].as_str() {
-            Some(alternatives::open(&app.pool, uid, &s, &source, branch, false).await?)
+        let original_proof = if !k.is_empty() {
+            let target = &a["target"];
+            let reviewed = if let Some(branch) = target["alternative"].as_str() {
+                Some(alternatives::open(&app.pool, uid, &s, &source, branch, false).await?)
+            } else {
+                None
+            };
+            let args = json!({
+                "id": k,
+                "page": target["page"].as_u64().unwrap_or(0),
+                "target": target,
+                "revision": rev
+            });
+            let proof =
+                worker::invoke_sync(&app, uid, "render_spread", args, None, reviewed).await?;
+            proof["url"].as_str().map(str::to_owned)
         } else {
             None
         };
-        let args = json!({
-            "id": k,
-            "page": target["page"].as_u64().unwrap_or(0),
-            "target": target,
-            "revision": rev
-        });
-        let proof = worker::invoke_sync(&app, uid, "render_spread", args, None, reviewed).await?;
-        original_proof = proof["url"].clone();
+        let receipt = store::create_thread(
+            &app.pool,
+            uid,
+            k,
+            rev as i64,
+            a["round"].as_str(),
+            &a["target"],
+            original_proof.as_deref(),
+            a["author"].as_str().unwrap_or("Reviewer"),
+            key(&a, "body")?,
+        )
+        .await?;
+        if !token.is_empty() {
+            store::save_receipt(&app.pool, uid, &token, op, &digest, &receipt).await?;
+        }
+        return Ok(receipt);
     }
+    if op == "reply_to_finding" {
+        let receipt = store::reply_thread(
+            &app.pool,
+            uid,
+            key(&a, "finding")?,
+            key(&a, "last")?,
+            key(&a, "status")?,
+            a["author"].as_str().unwrap_or("Agent"),
+            key(&a, "body")?,
+            &a["proof"],
+            &a["change"],
+            rev as i64,
+        )
+        .await?;
+        if !token.is_empty() {
+            store::save_receipt(&app.pool, uid, &token, op, &digest, &receipt).await?;
+        }
+        return Ok(receipt);
+    }
+
+    if a["expected"] != rev {
+        return Err(format!("Edition changed. Refresh revision {rev}"));
+    }
+
     let mut receipt = json!({});
     let mut book = None;
     match op {
@@ -820,69 +599,6 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
                 return Ok(s);
             }
         }
-        "comment_on_layout" | "reply_to_finding" => {
-            let last = id();
-            if op == "comment_on_layout" && a["target"]["region"].is_array() {
-                let coords = a["target"]["region"].as_array().unwrap();
-                if coords.len() != 4
-                    || coords
-                        .iter()
-                        .any(|n| n.as_f64().is_none_or(|v| !(0.0..=100.0).contains(&v)))
-                {
-                    return Err("Region must contain four page percentages".into());
-                }
-            }
-            let ts = s["threads"].as_array_mut().unwrap();
-            if op == "comment_on_layout" {
-                ts.insert(
-                    0,
-                    json!({
-                        "finding": id(),
-                        "id": k,
-                        "round": a["round"],
-                        "target": a["target"],
-                        "originalProof": original_proof,
-                        "at": rev,
-                        "replies": [],
-                        "status": "open"
-                    }),
-                );
-            }
-            let t = if op == "comment_on_layout" {
-                &mut ts[0]
-            } else {
-                let t = ts
-                    .iter_mut()
-                    .find(|t| t["finding"] == a["finding"])
-                    .ok_or("Unknown finding")?;
-                if t["last"] != a["last"] {
-                    return Err("New reply. Read the thread again.".into());
-                }
-                let state = key(&a, "status")?;
-                if !["resolved", "ready", "rejected", "open"].contains(&state) {
-                    return Err("Invalid status".into());
-                }
-                t["status"] = json!(state);
-                t
-            };
-            t["last"] = json!(last);
-            let status = t["status"].clone();
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_millis() as u64;
-            t["replies"].as_array_mut().unwrap().push(json!({
-                "id": last,
-                "timestamp": now,
-                "author": a["author"].as_str().unwrap_or("Agent"),
-                "body": key(&a, "body")?,
-                "proof": a["proof"],
-                "change": a["change"],
-                "status": status,
-                "at": rev
-            }));
-            receipt = json!({"last": last, "finding": t["finding"]});
-        }
         "create_alternative" => {
             let name = id();
             let step = alternatives::patch(&a);
@@ -922,7 +638,7 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
                     edition::apply(&mut proposal, docs, &step)?;
                     s["alternatives"][name]["steps"]
                         .as_array_mut()
-                        .unwrap()
+                        .ok_or("Corrupt alternative steps")?
                         .push(step);
                 }
                 if op == "accept_alternative" {
@@ -966,10 +682,11 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
                 worker::invoke_sync(&app, uid, "render_spread", before, None, None).await?;
             let mut new =
                 worker::invoke_sync(&app, uid, "render_spread", after, None, Some(draft)).await?;
-            let png = old.as_object_mut().unwrap().remove("png");
-            let png2 = new.as_object_mut().unwrap().remove("png");
+            let png = old.as_object_mut().and_then(|o| o.remove("png"));
+            let png2 = new.as_object_mut().and_then(|o| o.remove("png"));
+            let delta = new["total"].as_i64().unwrap_or(0) - old["total"].as_i64().unwrap_or(0);
             return Ok(json!({
-                "delta": new["total"].as_i64().unwrap() - old["total"].as_i64().unwrap(),
+                "delta": delta,
                 "before": old,
                 "after": new,
                 "png": png,
@@ -1056,8 +773,10 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
             if !s["fonts"].is_array() {
                 s["fonts"] = json!([]);
             }
-            if !s["fonts"].as_array().unwrap().contains(&a["asset"]) {
-                s["fonts"].as_array_mut().unwrap().push(json!(name));
+            if let Some(fonts) = s["fonts"].as_array_mut()
+                && !fonts.contains(&a["asset"])
+            {
+                fonts.push(json!(name));
             }
         }
         "restore_document" => {
@@ -1072,7 +791,7 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
         "discard_copyfit" => {
             s["proposals"]
                 .as_object_mut()
-                .unwrap()
+                .ok_or("No proposals")?
                 .remove(key(&a, "proposal")?)
                 .ok_or("Unknown proposal")?;
         }
@@ -1100,7 +819,9 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
                     return Err("Outdated proposal".into());
                 }
                 let proposal = s["proposals"][p].clone();
-                s["proposals"].as_object_mut().unwrap().remove(p);
+                if let Some(map) = s["proposals"].as_object_mut() {
+                    map.remove(p);
+                }
                 let pulled = yarnomancy::push(
                     edition_id,
                     key(&source, "sha")?,
@@ -1175,40 +896,23 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
         s["redo"] = json!([]);
     }
     s["revision"] = json!(rev + 1);
-    s["history"].as_array_mut().unwrap().insert(
-        0,
-        json!({
-            "revision": rev + 1,
-            "author": a["author"],
-            "label": a["label"].as_str().unwrap_or(op),
-            "id": k
-        }),
-    );
-    s["history"].as_array_mut().unwrap().truncate(120);
+    if !s["history"].is_array() {
+        s["history"] = json!([]);
+    }
+    if let Some(history) = s["history"].as_array_mut() {
+        history.insert(
+            0,
+            json!({
+                "revision": rev + 1,
+                "author": a["author"],
+                "label": a["label"].as_str().unwrap_or(op),
+                "id": k
+            }),
+        );
+        history.truncate(40);
+    }
     receipt["publication"] = json!(uid);
     receipt["revision"] = json!(rev + 1);
-    if !token.is_empty() {
-        if !s["receipts"].is_object() {
-            s["receipts"] = json!({});
-        }
-        if !s["receiptOrder"].is_array() {
-            s["receiptOrder"] = json!([]);
-        }
-        s["receipts"][&token] = json!({"digest": digest, "operation": op, "result": receipt});
-        let mut expired = Vec::new();
-        {
-            let order = s["receiptOrder"].as_array_mut().unwrap();
-            order.push(json!(token));
-            while order.len() > 64 {
-                if let Some(old) = order.remove(0).as_str() {
-                    expired.push(old.to_string());
-                }
-            }
-        }
-        for old in expired {
-            s["receipts"].as_object_mut().unwrap().remove(&old);
-        }
-    }
     store::save(
         &app.pool,
         uid,
@@ -1218,6 +922,9 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
         book.is_some(),
     )
     .await?;
+    if !token.is_empty() {
+        store::save_receipt(&app.pool, uid, &token, op, &digest, &receipt).await?;
+    }
     Ok(receipt)
 }
 
@@ -1400,7 +1107,7 @@ async fn api(
     }
 }
 
-async fn mcp(
+async fn mcp_handler(
     State(app): State<Shared>,
     Extension(actor): Extension<Actor>,
     Json(q): Json<V>,
@@ -1414,7 +1121,7 @@ async fn mcp(
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "Presswright", "version": "0.1.0"}
         }),
-        "tools/list" => json!({"tools": catalog()}),
+        "tools/list" => json!({"tools": mcp::catalog()}),
         "ping" => json!({}),
         "tools/call" => {
             let p = &q["params"];
@@ -1462,7 +1169,6 @@ async fn check(State(app): State<Shared>, mut req: Request, next: Next) -> Respo
         return next.run(req).await;
     }
     if let Some(origin) = &app.origin {
-        // The shared ALB validates web, agent, and API-key JWTs before invoking Lambda.
         let mut response = if let Some(account) = ahara_account(&req) {
             req.extensions_mut().insert(Actor(Some(account)));
             next.run(req).await
@@ -1532,7 +1238,7 @@ async fn main() -> Result<()> {
     });
     let router = Router::new()
         .route("/api/{op}", post(api))
-        .route("/mcp", post(mcp))
+        .route("/mcp", post(mcp_handler))
         .route("/stage", post(stage))
         .route("/manifest", post(manifest))
         .route("/health", get(|| async { "ok" }))

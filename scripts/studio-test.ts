@@ -52,15 +52,16 @@ assert.deepEqual(impact.after, [1]);
 assert.equal((await call("read_layout", { id })).total, 3);
 assert.equal((await call("read_layout", { id, alternative })).total, 1);
 const thread = await call("comment_on_layout", {
-  expected: 2,
   id,
   body: comment,
   target: { part },
 });
-await call("accept_alternative", { expected: 3, alternative });
-await call("undo_layout", { expected: 4 });
+// Comments live in pw_threads and must not needlessly bump layout revision.
+assert.equal(thread.revision, 2);
+await call("accept_alternative", { expected: 2, alternative });
+await call("undo_layout", { expected: 3 });
 assert.equal((await call("read_layout", { id })).total, 3);
-await call("redo_layout", { expected: 5 });
+await call("redo_layout", { expected: 4 });
 assert.equal((await call("read_layout", { id })).total, 1);
 const current = (await call("read_review_findings", { status: "open" }))[0];
 assert.equal(current.finding, thread.finding);
@@ -182,7 +183,7 @@ const mask = await call("export_edition", {
 const bytes = Buffer.from(await (await fetch(base + mask.url)).arrayBuffer());
 assert.match(bytes.toString("latin1"), /\/Separation/);
 assert.match(bytes.toString("latin1"), /\/OP true/);
-await call("comment_on_layout", { expected: 2, id, body: comment });
+await call("comment_on_layout", { id, body: comment });
 const all = await call("read_review_findings", {
   publication: undefined,
   volume: 0,
@@ -201,12 +202,11 @@ assert.ok(
   ).file("MasterSpreads/MasterSpread_master.xml"),
 );
 await assert.rejects(
-  call("freeze_release", { expected: 3, label: uuid(), body: uuid(), ids: [] }),
+  call("freeze_release", { expected: 2, label: uuid(), body: uuid(), ids: [] }),
   /Missing PDF/,
 );
 const dest = uuid();
 await call("comment_on_layout", {
-  expected: 3,
   id,
   body: uuid(),
   target: { part, quote: id },
@@ -220,7 +220,7 @@ const updated = {
   },
 };
 const refresh = await call("refresh_package", {
-  expected: 4,
+  expected: 2,
   preview: false,
   package: { sha: uuid(), title: uuid(), docs: updated, orders: [ids] },
 });
@@ -230,15 +230,15 @@ assert.equal(reanchored.currentTarget.part, dest);
 assert.equal(reanchored.target.part, part);
 console.log("Handoff, release guard and explicit source lineage passed");
 const preview = await call("refresh_package", {
-  expected: 5,
+  expected: 3,
   preview: true,
   package: { sha: uuid(), title: uuid(), docs: updated, orders: [ids] },
 });
 assert.ok(preview.impact?.after[0] > 0, preview.impactError);
-const jobReq = { expected: 5, operationKey: uuid(), volume: 0, format: "pdf" };
+const jobReq = { expected: 3, operationKey: uuid(), volume: 0, format: "pdf" };
 const queued = await call("queue_export", jobReq);
 assert.equal((await call("queue_export", jobReq)).job, queued.job);
-assert.equal((await call("studio")).revision, 5);
+assert.equal((await call("studio")).revision, 3);
 console.log("Refresh composition preview and job deduplication passed");
 if (process.env.PRESS_TEST_GS === "1") {
   const keys = [uuid(), uuid()];

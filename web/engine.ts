@@ -3,7 +3,7 @@ import Hypher from "hypher";
 import english from "hyphenation.en-us";
 const hyphenator = new Hypher(english);
 import { surface, correct } from "./geometry";
-import { lineRegion } from "./contour";
+import { lineRegion, lineRegions } from "./contour";
 import {
   outline,
   registerFaces,
@@ -18,6 +18,7 @@ export const names = [
   "Lora_400Regular_Italic.ttf",
   "DejaVuSerif.ttf",
   "DejaVuSans.ttf",
+  "Lora_700Bold_Italic.ttf",
 ];
 export let fonts: any[] = [];
 export function init(bytes: ArrayBuffer[]) {
@@ -72,6 +73,7 @@ function cascade(d: any, s: any) {
   const v =
     d.printVolume ?? s.orders?.findIndex((l: string[]) => l.includes(d.id));
   const { sectionStyles, volumeStyles, covers, ...settings } = s.settings || {};
+  void covers;
   return [
     ["Default", defaults],
     ["Source", d.slots?.[0]?.role === "plate" ? { wrap: "plate" } : {}],
@@ -169,6 +171,30 @@ function measure(t: string, limit: number, f: number, size: number, tr = 0) {
 }
 // Optimize whole paragraphs with a stable tie break. Floats and individually
 // sized glyphs have changing measures and use the baseline fitter instead.
+function parseInlineWords(raw: string, baseFont: number): { text: string; font: number }[] {
+  const stripped = raw
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/\[\[([^|\]]+\|)?([^\]]+)\]\]/g, "$2")
+    .replace(/^#+\s*|`/g, "");
+  const out: { text: string; font: number }[] = [];
+  const pushWords = (chunk: string, font: number) => {
+    for (const word of chunk.split(/\s+/).filter(Boolean)) {
+      out.push({ text: word, font });
+    }
+  };
+  const re = /(\*{1,3})([^*\n]+)\1/g;
+  let last = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(stripped)) !== null) {
+    if (m.index > last) pushWords(stripped.slice(last, m.index).replace(/\*+/g, ""), baseFont);
+    const stars = m[1].length;
+    const styledFont = stars >= 3 ? (fonts[5] ? 5 : 1) : stars === 2 ? 1 : 2;
+    pushWords(m[2], styledFont);
+    last = re.lastIndex;
+  }
+  if (last < stripped.length) pushWords(stripped.slice(last).replace(/\*+/g, ""), baseFont);
+  return out;
+}
 function paragraphBreaks(
   words: string[],
   measure: number,
@@ -176,10 +202,10 @@ function paragraphBreaks(
   face: number,
   size: number,
   tr: number,
-  measureWord = (value: string) => width(value, face, size, tr),
+  measureWord = (value: string, _idx: number) => width(value, face, size, tr),
 ) {
-  const lengths = words.map(measureWord),
-    space = measureWord(" ");
+  const lengths = words.map((w, i) => measureWord(w, i)),
+    space = measureWord(" ", -1);
   const cost = new Float64Array(words.length + 1),
     next = new Int32Array(words.length);
   for (let i = words.length - 1; i >= 0; i--) {
@@ -892,29 +918,34 @@ export function compose(d: any, s: any): Page[] {
       y += 3;
     }
     let idx = 0;
-    const emphasis = [...original.matchAll(/(\*{1,2})([^*\n]+)\1/g)];
-    if (emphasis.length) {
-      a.letters = { ...a.letters };
-      let cursor = 0;
-      for (const match of emphasis) {
-        cursor = displayText(original).indexOf(
-          match[2],
-          Math.max(cursor, displayText(original.slice(0, match.index)).length),
-        );
-        if (cursor < 0) continue;
-        const begin = graphemes(displayText(original).slice(0, cursor)).length;
-        for (let i = begin; i < begin + graphemes(match[2]).length; i++)
-          a.letters[i] = {
-            font: match[1].length === 2 ? 1 : 2,
-            ...a.letters[i],
-          };
-        cursor += match[2].length;
+    const hasExplicitLetters = !!a.letters && Object.keys(a.letters).length > 0;
+    if (hasExplicitLetters) {
+      const emphasis = [...original.matchAll(/(\*{1,3})([^*\n]+)\1/g)];
+      if (emphasis.length) {
+        a.letters = { ...a.letters };
+        let cursor = 0;
+        for (const match of emphasis) {
+          cursor = displayText(original).indexOf(
+            match[2],
+            Math.max(cursor, displayText(original.slice(0, match.index)).length),
+          );
+          if (cursor < 0) continue;
+          const begin = graphemes(displayText(original).slice(0, cursor)).length;
+          const empFont = match[1].length >= 3 ? (fonts[5] ? 5 : 1) : match[1].length === 2 ? 1 : 2;
+          for (let i = begin; i < begin + graphemes(match[2]).length; i++)
+            a.letters[i] = {
+              font: empFont,
+              ...a.letters[i],
+            };
+          cursor += match[2].length;
+        }
       }
     }
-    let drop = !!a.dropLines && !a.letters && !heading;
+    let drop = !!a.dropLines && !hasExplicitLetters && !heading;
     let streak = 0;
     for (const raw of original.split("\n")) {
       let content = clean(raw);
+      let styledTokens = hasExplicitLetters ? null : parseInlineWords(raw, f);
       if (drop && content) {
         const cap = graphemes(content)[0],
           height = lh * a.dropLines,
@@ -924,9 +955,14 @@ export function compose(d: any, s: any): Page[] {
         text(cap, left, y + height * 0.87, pt, f, a.color || t.ink, part.id);
         exclusions.push({ x: left, y, w: w + 4, h: height - 1, clearance: 0 });
         content = content.slice(cap.length).trimStart();
+        if (styledTokens?.length) {
+          const rest = styledTokens[0].text.slice(cap.length);
+          if (rest) styledTokens[0] = { ...styledTokens[0], text: rest };
+          else styledTokens = styledTokens.slice(1);
+        }
         drop = false;
       }
-      if (raw.includes("\t") && !a.letters) {
+      if (raw.includes("\t") && !hasExplicitLetters) {
         ensure(lh);
         const cells = raw.split("\t"),
           tab = (i: number) =>
@@ -964,15 +1000,21 @@ export function compose(d: any, s: any): Page[] {
         }
         continue;
       }
-      const words = content.split(/\s+/).filter(Boolean);
+      const words = styledTokens ? styledTokens.map((tok) => tok.text) : content.split(/\s+/).filter(Boolean);
+      const wordFonts = styledTokens ? styledTokens.map((tok) => tok.font) : words.map(() => f);
       if (!words.length) {
         idx++;
         if (verse) y += lh;
       }
+      const measureStyled = (value: string, wordIndex: number) => {
+        const wf = wordIndex >= 0 ? (wordFonts[wordIndex] ?? f) : f;
+        return recipe
+          ? measureRun(value, wf, size, tracking, wf === f ? recipe : { ...recipe, axes: undefined })
+          : width(value, wf, size, tracking);
+      };
       let start = 0;
       const plan =
-        !a.letters &&
-        !a.hyphenate &&
+        !hasExplicitLetters &&
         !verse &&
         !heading &&
         !exclusions.length &&
@@ -985,11 +1027,11 @@ export function compose(d: any, s: any): Page[] {
               f,
               size,
               tracking,
-              measureWord,
+              measureStyled,
             )
           : null;
-      const length = (word: string, offset: number) =>
-        a.letters
+      const length = (word: string, offset: number, wordIndex = -1) =>
+        hasExplicitLetters
           ? graphemes(word).reduce((sum, c, i) => {
               const l = a.letters[offset + i] || {};
               return (
@@ -999,7 +1041,7 @@ export function compose(d: any, s: any): Page[] {
                 (l.kern || 0)
               );
             }, 0)
-          : measureWord(word);
+          : measureStyled(word, wordIndex);
       while (start < words.length) {
         if (t.grid) y = m + 10 + Math.ceil((y - m - 10) / t.grid) * t.grid;
         ensure(lh);
@@ -1023,121 +1065,144 @@ export function compose(d: any, s: any): Page[] {
               clearance: 0,
             });
         }
-        const region = lineRegion(left, left + avail, y, lh, bands);
-        const max = region.w - (board ? 16 : 0) - inset;
-        if (bands.length && max < Math.min(55, avail * 0.4)) {
+        const slotsForLine = t.multiWrap && bands.length
+          ? lineRegions(left, left + avail, y, lh, bands, Math.min(55, avail * 0.3))
+          : [lineRegion(left, left + avail, y, lh, bands)];
+        if (bands.length && (!slotsForLine.length || slotsForLine.every((r) => r.w - (board ? 16 : 0) - inset < Math.min(55, avail * 0.3)))) {
           y += lh;
           if (y > h - m - foot) advanceRegion();
           continue;
         }
-        let end = start,
-          len = 0,
-          pos = idx;
-        while (end < (plan?.[start] || words.length)) {
-          const sp = end === start ? 0 : length(" ", pos++);
-          const n = length(words[end], pos);
-          if (end > start && len + sp + n > max) break;
-          len += sp + n;
-          pos += a.letters
-            ? graphemes(words[end++]).length
-            : words[end++].length;
-        }
-        if (
-          t.minLines >= 2 &&
-          end < words.length &&
-          y + 2 * lh > h - m - foot &&
-          y > m + 10 &&
-          (!start ||
-            (start > 1 &&
-              width(words.slice(end, end + 30).join(" "), f, size, tracking) <=
-                max &&
-              words.length - end <= 30))
-        ) {
-          advanceRegion();
-          continue;
-        }
-        if (
-          a.hyphenate &&
-          !a.letters &&
-          !verse &&
-          streak < 2 &&
-          (!a.language || a.language.startsWith("en"))
-        ) {
-          const split = len > max ? start : end;
-          const word = words[split];
-          if (word && word.length > 5) {
-            const segments = hyphenator.hyphenate(word);
-            const prefixWidth = split === start ? 0 : len + measureWord(" ");
-            for (let n = segments.length - 1; n > 0; n--) {
-              const prefix = segments.slice(0, n).join("") + "-";
-              if (prefixWidth + measureWord(prefix) <= max) {
-                words.splice(split, 1, prefix, segments.slice(n).join(""));
-                len = prefixWidth + measureWord(prefix);
-                end = split + 1;
-                break;
+        let advanced = false;
+        for (const region of slotsForLine) {
+          if (start >= words.length) break;
+          const segInset = region === slotsForLine[0] ? inset : 0;
+          const max = region.w - (board ? 16 : 0) - segInset;
+          if (max < 24) continue;
+          let end = start,
+            len = 0,
+            pos = idx;
+          const usePlan = !a.hyphenate && slotsForLine.length === 1 && plan;
+          while (end < (usePlan ? plan[start] || words.length : words.length)) {
+            const sp = end === start ? 0 : length(" ", pos++, -1);
+            const n = length(words[end], pos, end);
+            if (end > start && len + sp + n > max) break;
+            len += sp + n;
+            pos += hasExplicitLetters
+              ? graphemes(words[end++]).length
+              : words[end++].length;
+          }
+          if (
+            region === slotsForLine[0] &&
+            t.minLines >= 2 &&
+            end < words.length &&
+            y + 2 * lh > h - m - foot &&
+            y > m + 10 &&
+            (!start ||
+              (start > 1 &&
+                width(words.slice(end, end + 30).join(" "), f, size, tracking) <=
+                  max &&
+                words.length - end <= 30))
+          ) {
+            advanceRegion();
+            advanced = true;
+            break;
+          }
+          if (
+            a.hyphenate &&
+            !hasExplicitLetters &&
+            !verse &&
+            streak < 2 &&
+            (!a.language || a.language.startsWith("en"))
+          ) {
+            const split = len > max ? start : end;
+            const word = words[split];
+            if (word && word.length > 5) {
+              const wf = wordFonts[split] ?? f;
+              const segments = hyphenator.hyphenate(word);
+              const prefixWidth = split === start ? 0 : len + measureWord(" ");
+              for (let n = segments.length - 1; n > 0; n--) {
+                const prefix = segments.slice(0, n).join("") + "-";
+                if (prefixWidth + width(prefix, wf, size, tracking) <= max) {
+                  words.splice(split, 1, prefix, segments.slice(n).join(""));
+                  wordFonts.splice(split, 1, wf, wf);
+                  len = prefixWidth + width(prefix, wf, size, tracking);
+                  end = split + 1;
+                  break;
+                }
               }
             }
           }
-        }
-        const line = words.slice(start, end).join(" ");
-        streak = line.endsWith("-") ? streak + 1 : 0;
-        const align =
-          (end === words.length ? a.lastAlign : undefined) ??
-          a.align ??
-          (verse ? "center" : heading ? "left" : t.align);
-        const extra =
-          align === "justify" && end < words.length && end - start > 1
-            ? (max - len) / (end - start - 1)
-            : 0;
-        let x =
-          region.x +
-          inset +
-          (board ? 8 : 0) +
-          (align === "center"
-            ? (max - len) / 2
-            : align === "right"
-              ? max - len
-              : 0);
-        const ink = board ? t.paper : a.color || t.ink;
-        const from = p!.ops.length;
-        if (a.letters) {
-          for (const c of graphemes(line)) {
-            const l = a.letters[idx++] || {};
-            text(
-              c,
-              x,
-              y + size - (l.raise || 0),
-              l.size || size,
-              l.font ?? f,
-              l.color || ink,
-              part.id,
-            );
-            if (l.outline && c.trim()) p!.ops.at(-1).outline = l.outline;
-            if ((l.angle || l.scale) && c.trim())
-              p!.ops.at(-1).transforms = [
-                {
-                  x,
-                  y: y + size - (l.raise || 0),
-                  angle: l.angle || 0,
-                  scale: l.scale || 1,
-                },
-              ];
-            x += length(c, idx - 1) + (c === " " ? extra : 0);
+          const line = words.slice(start, end).join(" ");
+          streak = line.endsWith("-") ? streak + 1 : 0;
+          const align =
+            (end === words.length ? a.lastAlign : undefined) ??
+            a.align ??
+            (verse ? "center" : heading ? "left" : t.align);
+          const extra =
+            align === "justify" && end < words.length && end - start > 1
+              ? (max - len) / (end - start - 1)
+              : 0;
+          let x =
+            region.x +
+            segInset +
+            (board ? 8 : 0) +
+            (align === "center"
+              ? (max - len) / 2
+              : align === "right"
+                ? max - len
+                : 0);
+          const ink = board ? t.paper : a.color || t.ink;
+          const from = p!.ops.length;
+          if (hasExplicitLetters) {
+            for (const c of graphemes(line)) {
+              const l = a.letters[idx++] || {};
+              text(
+                c,
+                x,
+                y + size - (l.raise || 0),
+                l.size || size,
+                l.font ?? f,
+                l.color || ink,
+                part.id,
+              );
+              if (l.outline && c.trim()) p!.ops.at(-1).outline = l.outline;
+              if ((l.angle || l.scale) && c.trim())
+                p!.ops.at(-1).transforms = [
+                  {
+                    x,
+                    y: y + size - (l.raise || 0),
+                    angle: l.angle || 0,
+                    scale: l.scale || 1,
+                  },
+                ];
+              x += length(c, idx - 1) + (c === " " ? extra : 0);
+            }
+            idx++;
+          } else {
+            const mixedFonts = new Set(wordFonts.slice(start, end)).size > 1;
+            if (extra > 0 || mixedFonts) {
+              const spaceW = measureWord(" ") + extra;
+              for (let wi = start; wi < end; wi++) {
+                const wf = wordFonts[wi] ?? f;
+                const wText = words[wi];
+                text(wText, x, y + size, size, wf, ink, part.id, tracking, wf === f ? recipe : undefined);
+                x += measureStyled(wText, wi) + (wi + 1 < end ? spaceW : 0);
+              }
+            } else {
+              const wf = wordFonts[start] ?? f;
+              text(line, x, y + size, size, wf, ink, part.id, tracking, wf === f ? recipe : undefined);
+            }
           }
-          idx++;
-        } else if (extra > 0) {
-          for (const word of words.slice(start, end)) {
-            text(word, x, y + size, size, f, ink, part.id, tracking, recipe);
-            x += measureWord(word) + measureWord(" ") + extra;
+          for (const o of p!.ops.slice(from)) {
+            o.column = column;
+            o.readingOrder = p!.ops.indexOf(o);
           }
-        } else text(line, x, y + size, size, f, ink, part.id, tracking, recipe);
-        for (const o of p!.ops.slice(from)) {
-          o.column = column;
-          o.readingOrder = p!.ops.indexOf(o);
+          if (len > max + 1) p!.issues.push("Long line · " + part.id);
+          start = end;
         }
-        if (len > max + 1) p!.issues.push("Long line · " + part.id);
+        if (advanced) continue;
         y += lh;
-        start = end;
       }
     }
     for (const locator of a.references || part.references || []) {
