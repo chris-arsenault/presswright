@@ -1,0 +1,17 @@
+/dist/
+/target/
+/node_modules/
+.env*
+!.env.example
+/data/
+/proofs/
+/art/
+/proxy/
+/uploads/
+/exports/
+/content/
+/manuscripts/
+*.tmp
+*.sql.gz
+*.dump
+__pycache__/

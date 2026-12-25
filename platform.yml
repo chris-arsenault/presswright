@@ -1,0 +1,8 @@
+project: presswright
+prefix: presswright
+migrations: db/migrations
+stack:
+  - rust
+  - typescript
+rust_dir: .
+typescript_dir: .
