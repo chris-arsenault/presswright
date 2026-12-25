@@ -175,16 +175,17 @@ module "api" {
 # ── Native Serverless Composition & Export Worker Lambda (Node 24 ZIP) ─────
 
 module "worker" {
-  source            = "../../.ahara-tf-patterns/modules/lambda"
-  name              = local.worker_name
-  package_file      = "${path.module}/../../dist-worker/worker.zip"
-  runtime           = "nodejs24.x"
-  handler           = "index.handler"
-  role_arn          = module.api.role_arn
-  vpc               = module.ctx.vpc
-  timeout           = 900
-  memory_size       = 3008
-  ephemeral_storage = 4096
+  source                         = "../../.ahara-tf-patterns/modules/lambda"
+  name                           = local.worker_name
+  package_file                   = "${path.module}/../../dist-worker/worker.zip"
+  runtime                        = "nodejs24.x"
+  handler                        = "index.handler"
+  role_arn                       = module.api.role_arn
+  vpc                            = module.ctx.vpc
+  timeout                        = 900
+  memory_size                    = 3008
+  ephemeral_storage              = 4096
+  reserved_concurrent_executions = 4
 
   environment = merge(local.api_db_env, {
     ASSET_BUCKET = aws_s3_bucket.assets.id

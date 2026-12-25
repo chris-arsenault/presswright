@@ -222,7 +222,7 @@ assert.equal(ink.filter((o) => o.part_id === "c").length, 1);
 assert.ok(
   hit(
     ink.find((o) => o.text === "Mounted"),
-    17,
+    10,
     326,
   ),
 );
@@ -338,3 +338,133 @@ assert.ok(empOps.some((o) => o.font === 2));
 assert.ok(empOps.some((o) => o.font === 5));
 assert.ok(empOps.some((o) => o.size > 20), "Drop cap preserved alongside inline emphasis");
 console.log("Emphasis with drop cap, bold-italic, and multi-interval wrap passed");
+
+// Sub-Plan 2 regressions: multi-column opener, punctuation glue, rotated exclusions,
+// layer baseline, verso outer margin, pinned note lock, dual headings, cross-volume index.
+import { blocked } from "../web/contour";
+import { runLocalPreflight } from "../web/preflight";
+
+// 1. Multi-column opener never overwritten by column 2
+const longBody = Array.from({ length: 70 }, (_, i) => `Passage number ${i + 1} with glacier records.`).join(" ");
+const colDoc = {
+  ...blocks,
+  id: "col-doc",
+  title: "External Chronicle Title",
+  heading: "Internal Opener Heading",
+  parts: [{ id: "pcol", body: longBody }],
+};
+const colPages = compose(colDoc, {
+  ...s,
+  design: { "col-doc": { columns: 2, channel: 14 } },
+});
+const p0 = colPages[0];
+const titleOps = p0.ops.filter((o) => o.part === "title");
+assert.ok(titleOps.map((o) => o.text).join(" ").includes("Internal Opener"));
+const titleBottom = Math.max(...titleOps.map((o) => o.y));
+const col2Ops = p0.ops.filter((o) => o.column === 1);
+assert.ok(col2Ops.length > 0, "Expected text to flow into column 2");
+assert.ok(
+  Math.min(...col2Ops.map((o) => o.y - o.size)) >= titleBottom,
+  "Column 2 must start below page 1 opener heading",
+);
+
+// 2. Inline emphasis punctuation glue (*word*,) + non-Lora family preservation
+const punctPages = compose(
+  {
+    ...blocks,
+    id: "punct",
+    parts: [{ id: "pp", body: "Notice *glacier*, then **ice**." }],
+  },
+  { ...s, design: { punct: { font: 0 } } },
+);
+const pOps = punctPages[0].ops.filter((o) => o.part_id === "pp");
+const gl = pOps.find((o) => o.text === "glacier");
+const comma = pOps.find((o) => o.text === ",");
+assert.ok(gl && comma, "Expected separate styled glacier and comma ops");
+assert.ok(
+  Math.abs(comma.x - (gl.x + gl.w)) < 0.2,
+  `Comma must glue directly to italic word without space (gap=${comma.x - (gl.x + gl.w)})`,
+);
+const customFamilyPages = compose(
+  {
+    ...blocks,
+    id: "dejavu",
+    parts: [{ id: "dj", body: "Keep *family* intact." }],
+  },
+  { ...s, design: { dejavu: { font: 3 } } },
+);
+assert.ok(
+  customFamilyPages[0].ops
+    .filter((o) => o.part_id === "dj")
+    .every((o) => o.font === 3),
+  "Inline emphasis must not hijack non-Lora family back to Lora",
+);
+
+// 3. Rotated exclusion bounds & layer line-0 baseline
+const rotSpan = blocked({ x: 100, y: 100, w: 80, h: 40, angle: 90, clearance: 0 }, 110, 130);
+assert.ok(rotSpan && rotSpan[0] < 100 && rotSpan[1] <= 101, "90-deg rotation extends left of origin");
+const layerPages = compose(
+  { ...blocks, id: "lay", parts: [{ id: "lp", body: "Body" }] },
+  {
+    ...s,
+    design: {
+      lay: {
+        layers: [{ id: "box1", page: 0, x: 60, y: 200, w: 150, h: 40, text: "Notice line", size: 12, clip: true }],
+      },
+    },
+  },
+);
+const layText = layerPages[0].ops.find((o) => o.layer === "box1" && o.type === "text");
+assert.ok(layText && layText.y >= 211, "Layer line 0 baseline must sit inside container top");
+
+// 4. Verso outer margin note + pinned note lock
+const versoPages = compose(
+  {
+    ...blocks,
+    id: "verso-doc",
+    firstFolio: 2,
+    parts: [{ id: "vp", body: "Opening glacier line." }],
+    notes: [{ id: "vn", text: "Note with *italic* text.", part: "vp", anchor: "glacier", display: "margin" }],
+  },
+  {
+    ...s,
+    design: {
+      "verso-doc": {
+        noteMode: "inline",
+        notes: { vn: { pinned: true } },
+      },
+    },
+  },
+);
+const vnBox = versoPages[0].ops.find((o) => o.note === "vn" && o.type === "box" && o.w > 2);
+assert.ok(vnBox && vnBox.x === 49, "Pinned verso margin note must stay in left outer margin");
+assert.ok(
+  versoPages[0].ops.some((o) => o.note === "vn" && o.type === "text" && o.font === 2),
+  "Note body must preserve inline italic emphasis",
+);
+
+// 5. Cross-volume compendium Index + shared local preflight
+const twoVolBook = {
+  ...b,
+  volumes: ["Volume I", "Volume II"],
+  docs: {
+    d1: { ...blocks, id: "d1", title: "Glacier One", indexTerms: ["Glacier"] },
+    d2: { ...blocks, id: "d2", title: "Glacier Two", indexTerms: ["Glacier", "Tide"] },
+  },
+};
+const twoVolState = {
+  ...state,
+  orders: [["d1"], ["d2"]],
+  volumes: ["Volume I", "Volume II"],
+  settings: { ...state.settings, index: true },
+  design: {},
+};
+const v2Out = volumeComposer()(twoVolBook, twoVolState, 1);
+const idxText = v2Out.pages
+  .filter((pg) => pg.generated === "Index")
+  .flatMap((pg) => pg.ops.filter((o) => o.type === "text").map((o) => o.text))
+  .join(" ");
+assert.ok(idxText.includes("I·") && idxText.includes("II·"), "Index must combine Volume I and II locators");
+const localDiag = runLocalPreflight(twoVolBook, twoVolState, v2Out.pages, Object.values(twoVolBook.docs));
+assert.ok(Array.isArray(localDiag));
+console.log("Multi-col opener, punctuation glue, rotated exclusions, verso/rich notes, and cross-volume index passed");

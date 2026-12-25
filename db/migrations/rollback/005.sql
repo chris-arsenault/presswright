@@ -1,5 +1,5 @@
-UPDATE pw_publications p
-SET state = COALESCE(p.state, '{}'::jsonb) || jsonb_build_object(
+UPDATE pw_revisions r
+SET state = COALESCE(r.state, '{}'::jsonb) || jsonb_build_object(
   'threads',
   COALESCE((
     SELECT jsonb_agg(jsonb_strip_nulls(jsonb_build_object(
@@ -16,9 +16,12 @@ SET state = COALESCE(p.state, '{}'::jsonb) || jsonb_build_object(
       'replies', t.replies
     )) ORDER BY t.created_at DESC)
     FROM pw_threads t
-    WHERE t.publication = p.id
+    WHERE t.publication = r.publication
   ), '[]'::jsonb)
-);
+)
+FROM pw_publications p
+WHERE r.publication = p.id
+  AND r.rev = p.head;
 
 DROP TABLE IF EXISTS pw_receipts;
 DROP TABLE IF EXISTS pw_threads;

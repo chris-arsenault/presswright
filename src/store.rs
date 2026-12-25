@@ -18,7 +18,8 @@ use std::collections::HashSet;
 use std::env;
 
 const RDS_CA_BUNDLE: &[u8] = include_bytes!("../certs/rds-global-bundle.pem");
-const MAX_CHECKPOINTS: i64 = 20;
+pub const MAX_CHECKPOINTS: i64 = 20;
+const MAX_PROOFS: i64 = 24;
 const MAX_RECEIPTS: i64 = 64;
 
 pub fn err(e: impl std::fmt::Display) -> String {
@@ -244,6 +245,20 @@ fn protected_revisions(s: &V, head: i64) -> Vec<i64> {
     keep.into_iter().collect()
 }
 
+fn pinned_proofs(s: &V) -> Vec<String> {
+    let mut keep = HashSet::new();
+    for (_, rel) in s["releases"].as_object().into_iter().flatten() {
+        for out in rel["outputs"].as_array().into_iter().flatten() {
+            if let Some(url) = out["url"].as_str()
+                && let Some(name) = url.strip_prefix("/proofs/")
+            {
+                keep.insert(name.to_owned());
+            }
+        }
+    }
+    keep.into_iter().collect()
+}
+
 pub async fn save(
     pool: &PgPool,
     uid: &str,
@@ -251,6 +266,7 @@ pub async fn save(
     s: &V,
     previous: u64,
     source_changed: bool,
+    receipt: Option<(&str, &str, &str, &V)>,
 ) -> Result<(), String> {
     let mut tx = pool.begin().await.map_err(err)?;
     let rev = previous as i64;
@@ -328,6 +344,39 @@ pub async fn save(
         }
     }
 
+    // Prune unpinned transient proofs first so old render_spread calls do not pin pw_revisions forever.
+    let release_proofs = pinned_proofs(&persisted);
+    query(
+        "DELETE FROM pw_proofs p \
+         WHERE p.publication = $1 \
+           AND NOT (p.filename = ANY($2)) \
+           AND p.filename NOT IN ( \
+             SELECT filename FROM pw_proofs WHERE publication = $1 ORDER BY created_at DESC LIMIT $3 \
+           ) \
+           AND NOT EXISTS ( \
+             SELECT 1 FROM pw_jobs j \
+             WHERE j.publication = p.publication \
+               AND j.result->>'url' = '/proofs/' || p.filename \
+           ) \
+           AND NOT EXISTS ( \
+             SELECT 1 FROM pw_threads t \
+             WHERE t.publication = p.publication \
+               AND ( \
+                 t.original_proof = '/proofs/' || p.filename \
+                 OR EXISTS ( \
+                   SELECT 1 FROM jsonb_array_elements(t.replies) r \
+                   WHERE r->>'proof' = '/proofs/' || p.filename \
+                 ) \
+               ) \
+           )",
+    )
+    .bind(uid)
+    .bind(&release_proofs)
+    .bind(MAX_PROOFS)
+    .execute(&mut *tx)
+    .await
+    .map_err(err)?;
+
     // Prune unreferenced old checkpoints beyond the bounded window so revisions never grow endlessly.
     let keep = protected_revisions(&persisted, next_rev);
     query(
@@ -347,7 +396,48 @@ pub async fn save(
     .await
     .map_err(err)?;
 
+    if let Some((token, op, digest, res)) = receipt
+        && !token.is_empty()
+    {
+        write_receipt_tx(&mut tx, uid, token, op, digest, res).await?;
+    }
+
     tx.commit().await.map_err(err)
+}
+
+async fn write_receipt_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    uid: &str,
+    token: &str,
+    op: &str,
+    digest: &str,
+    result: &V,
+) -> Result<(), String> {
+    query(
+        "INSERT INTO pw_receipts(publication, token, operation, digest, result) \
+         VALUES($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
+    )
+    .bind(uid)
+    .bind(token)
+    .bind(op)
+    .bind(digest)
+    .bind(Json(result))
+    .execute(&mut **tx)
+    .await
+    .map_err(err)?;
+    query(
+        "DELETE FROM pw_receipts \
+         WHERE publication = $1 \
+           AND token NOT IN ( \
+             SELECT token FROM pw_receipts WHERE publication = $1 ORDER BY created_at DESC LIMIT $2 \
+           )",
+    )
+    .bind(uid)
+    .bind(MAX_RECEIPTS)
+    .execute(&mut **tx)
+    .await
+    .map_err(err)?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -361,6 +451,7 @@ pub async fn create_thread(
     original_proof: Option<&str>,
     author: &str,
     body: &str,
+    receipt_meta: Option<(&str, &str, &str)>,
 ) -> Res {
     let finding = id();
     let last = id();
@@ -378,6 +469,7 @@ pub async fn create_thread(
         "status": "open",
         "at": rev
     }]);
+    let mut tx = pool.begin().await.map_err(err)?;
     query(
         "INSERT INTO pw_threads \
          (finding, publication, doc_id, status, round, target, original_proof, at_rev, last_reply, replies) \
@@ -392,15 +484,22 @@ pub async fn create_thread(
     .bind(rev)
     .bind(&last)
     .bind(Json(&replies))
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(err)?;
-    Ok(json!({
+    let out = json!({
         "publication": uid,
         "revision": rev,
         "finding": finding,
         "last": last
-    }))
+    });
+    if let Some((token, op, digest)) = receipt_meta
+        && !token.is_empty()
+    {
+        write_receipt_tx(&mut tx, uid, token, op, digest, &out).await?;
+    }
+    tx.commit().await.map_err(err)?;
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -415,6 +514,7 @@ pub async fn reply_thread(
     proof: &V,
     change: &V,
     rev: i64,
+    receipt_meta: Option<(&str, &str, &str)>,
 ) -> Res {
     if !["resolved", "ready", "rejected", "open"].contains(&status) {
         return Err("Invalid status".into());
@@ -434,12 +534,13 @@ pub async fn reply_thread(
         "status": status,
         "at": rev
     }]);
+    let mut tx = pool.begin().await.map_err(err)?;
     let exists: bool = query_scalar(
         "SELECT EXISTS(SELECT 1 FROM pw_threads WHERE publication = $1 AND finding = $2)",
     )
     .bind(uid)
     .bind(finding)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await
     .map_err(err)?;
     if !exists {
@@ -456,18 +557,25 @@ pub async fn reply_thread(
     .bind(&last)
     .bind(Json(&entry))
     .bind(expected_last)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(err)?;
     if res.rows_affected() != 1 {
         return Err("New reply. Read the thread again.".into());
     }
-    Ok(json!({
+    let out = json!({
         "publication": uid,
         "revision": rev,
         "finding": finding,
         "last": last
-    }))
+    });
+    if let Some((token, op, digest)) = receipt_meta
+        && !token.is_empty()
+    {
+        write_receipt_tx(&mut tx, uid, token, op, digest, &out).await?;
+    }
+    tx.commit().await.map_err(err)?;
+    Ok(out)
 }
 
 pub async fn lookup_receipt(
@@ -492,41 +600,6 @@ pub async fn lookup_receipt(
         return Err("Operation key reused for different request".into());
     }
     Ok(Some(row.get::<Json<V>, _>(2).0))
-}
-
-pub async fn save_receipt(
-    pool: &PgPool,
-    uid: &str,
-    token: &str,
-    op: &str,
-    digest: &str,
-    result: &V,
-) -> Result<(), String> {
-    query(
-        "INSERT INTO pw_receipts(publication, token, operation, digest, result) \
-         VALUES($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
-    )
-    .bind(uid)
-    .bind(token)
-    .bind(op)
-    .bind(digest)
-    .bind(Json(result))
-    .execute(pool)
-    .await
-    .map_err(err)?;
-    query(
-        "DELETE FROM pw_receipts \
-         WHERE publication = $1 \
-           AND token NOT IN ( \
-             SELECT token FROM pw_receipts WHERE publication = $1 ORDER BY created_at DESC LIMIT $2 \
-           )",
-    )
-    .bind(uid)
-    .bind(MAX_RECEIPTS)
-    .execute(pool)
-    .await
-    .map_err(err)?;
-    Ok(())
 }
 
 pub async fn ingest_asset(

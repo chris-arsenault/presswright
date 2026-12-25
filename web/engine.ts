@@ -2,9 +2,10 @@ import { instantiate } from "./templates";
 import Hypher from "hypher";
 import english from "hyphenation.en-us";
 const hyphenator = new Hypher(english);
-import { surface, correct } from "./geometry";
-import { lineRegion, lineRegions } from "./contour";
+import { surface, correct, needsPixelGrade } from "./geometry";
+import { lineRegion, lineRegions, transformPoint } from "./contour";
 import {
+  describe,
   outline,
   registerFaces,
   measureRun,
@@ -91,10 +92,12 @@ export function styleSources(d: any, s: any) {
     for (const key of Object.keys(values || {})) out[key] = name;
   return out;
 }
+const q = (n: number) => Math.round(n * 1000) / 1000;
+
 export function style(d: any, s: any): any {
   const result: any = Object.assign({}, ...cascade(d, s).map((row) => row[1]));
   if (result.layers?.length)
-    result.layers = instantiate(result.layers, d, result);
+    result.layers = instantiate(result.layers, d, result, measure);
   return result;
 }
 const clean = (v: string) =>
@@ -169,30 +172,70 @@ function measure(t: string, limit: number, f: number, size: number, tr = 0) {
   if (line) lines.push(line);
   return lines;
 }
+function resolveStyledFont(baseFont: number, stars: number): number {
+  if (baseFont === 0) {
+    return stars >= 3 ? (fonts[5] ? 5 : 1) : stars === 2 ? 1 : 2;
+  }
+  try {
+    const base = describe(baseFont);
+    const family = (base.family || "").toLowerCase();
+    const wantBold = stars >= 2;
+    const wantItalic = stars === 1 || stars >= 3;
+    for (let i = 0; i < fonts.length; i++) {
+      if (i === baseFont) continue;
+      const d = describe(i);
+      if ((d.family || "").toLowerCase() !== family) continue;
+      const sub = `${d.subfamily || ""} ${d.name || ""}`.toLowerCase();
+      const hasBold = /bold|black|heavy|semibold|demi/.test(sub);
+      const hasItalic = /italic|oblique/.test(sub);
+      if (hasBold === wantBold && hasItalic === wantItalic) return i;
+    }
+  } catch {
+    // keep active typeface if metadata unavailable
+  }
+  return baseFont;
+}
+
+type StyledToken = { text: string; font: number; joinPrev?: boolean };
+
 // Optimize whole paragraphs with a stable tie break. Floats and individually
 // sized glyphs have changing measures and use the baseline fitter instead.
-function parseInlineWords(raw: string, baseFont: number): { text: string; font: number }[] {
+function parseInlineWords(raw: string, baseFont: number): StyledToken[] {
   const stripped = raw
     .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
     .replace(/\[\[([^|\]]+\|)?([^\]]+)\]\]/g, "$2")
     .replace(/^#+\s*|`/g, "");
-  const out: { text: string; font: number }[] = [];
-  const pushWords = (chunk: string, font: number) => {
-    for (const word of chunk.split(/\s+/).filter(Boolean)) {
-      out.push({ text: word, font });
+  const out: StyledToken[] = [];
+  let prevEndedSpace = true;
+  const pushChunk = (chunk: string, font: number) => {
+    if (!chunk) return;
+    const startsSpace = /^\s/.test(chunk);
+    const endsSpace = /\s$/.test(chunk);
+    const parts = chunk.trim().split(/\s+/).filter(Boolean);
+    for (let i = 0; i < parts.length; i++) {
+      out.push({
+        text: parts[i],
+        font,
+        ...(i === 0 && !startsSpace && !prevEndedSpace && out.length > 0
+          ? { joinPrev: true }
+          : {}),
+      });
     }
+    if (parts.length) prevEndedSpace = endsSpace;
+    else if (/\s/.test(chunk)) prevEndedSpace = true;
   };
   const re = /(\*{1,3})([^*\n]+)\1/g;
   let last = 0;
   let m: RegExpExecArray | null;
   while ((m = re.exec(stripped)) !== null) {
-    if (m.index > last) pushWords(stripped.slice(last, m.index).replace(/\*+/g, ""), baseFont);
-    const stars = m[1].length;
-    const styledFont = stars >= 3 ? (fonts[5] ? 5 : 1) : stars === 2 ? 1 : 2;
-    pushWords(m[2], styledFont);
+    if (m.index > last)
+      pushChunk(stripped.slice(last, m.index).replace(/\*+/g, ""), baseFont);
+    const styledFont = resolveStyledFont(baseFont, m[1].length);
+    pushChunk(m[2], styledFont);
     last = re.lastIndex;
   }
-  if (last < stripped.length) pushWords(stripped.slice(last).replace(/\*+/g, ""), baseFont);
+  if (last < stripped.length)
+    pushChunk(stripped.slice(last).replace(/\*+/g, ""), baseFont);
   return out;
 }
 function paragraphBreaks(
@@ -203,6 +246,7 @@ function paragraphBreaks(
   size: number,
   tr: number,
   measureWord = (value: string, _idx: number) => width(value, face, size, tr),
+  joinPrev: boolean[] = [],
 ) {
   const lengths = words.map((w, i) => measureWord(w, i)),
     space = measureWord(" ", -1);
@@ -213,8 +257,9 @@ function paragraphBreaks(
     cost[i] = Infinity;
     let used = 0;
     for (let j = i; j < Math.min(i + 120, words.length); j++) {
-      used += lengths[j] + (j === i ? 0 : space);
+      used += lengths[j] + (j === i || joinPrev[j] ? 0 : space);
       if (j > i && used > limit) break;
+      if (j + 1 < words.length && joinPrev[j + 1]) continue;
       const residual = (limit - used) / size;
       const penalty =
         j === words.length - 1
@@ -228,6 +273,7 @@ function paragraphBreaks(
         next[i] = j + 1;
       }
     }
+    if (!next[i]) next[i] = i + 1;
   }
   return next;
 }
@@ -269,7 +315,7 @@ export function compose(d: any, s: any): Page[] {
   let exclusions: any[] = [],
     floatFrame: any;
   function box(x: number, y: number, w: number, h: number, color: string) {
-    p.ops.push({ type: "box", x, y, w, h, color });
+    p.ops.push({ type: "box", x: q(x), y: q(y), w: q(w), h: q(h), color });
   }
   function text(
     value: string,
@@ -294,14 +340,14 @@ export function compose(d: any, s: any): Page[] {
         type: "text",
         run,
         text: line,
-        x,
-        y,
-        size,
+        x: q(x),
+        y: q(y),
+        size: q(size),
         font: face,
         color,
         part,
         tracking,
-        w: a,
+        w: q(a),
       });
       x += a;
       line = "";
@@ -332,10 +378,10 @@ export function compose(d: any, s: any): Page[] {
       credit: t.metadata?.[asset]?.credit,
       protectedAreas: t.metadata?.[asset]?.protectedAreas,
       slot,
-      x,
-      y,
-      w: W,
-      h: H,
+      x: q(x),
+      y: q(y),
+      w: q(W),
+      h: q(H),
       offsets: t.placements?.[slot]?.offsets,
       contour: t.placements?.[slot]?.contour,
       clearance: t.placements?.[slot]?.clearance ?? 10,
@@ -351,11 +397,14 @@ export function compose(d: any, s: any): Page[] {
   let column = 0,
     left = m,
     columnY = m + 10;
+  const pendingFacing: any[] = [];
+  const isVerso = () => ((d.firstFolio || 1) + pages.length - 1) % 2 === 0;
+  const pageLeftBase = () => (margin > 0 && isVerso() ? m + margin : m);
   function page() {
     column = 0;
-    left = m;
     p = { w, h, id: d.id, index: pages.length, ops: [], issues: [] };
     pages.push(p);
+    left = pageLeftBase();
     y = pages.length === 1 && d.incoming ? d.incoming.y : m + 10;
     floatEnd = side = foot = 0;
     if (pages.length === 1 && d.incoming) foot = d.incoming.foot;
@@ -404,16 +453,31 @@ export function compose(d: any, s: any): Page[] {
     box(m, h - 34, area, 0.45, t.accent);
     text(String(pages.length), w / 2 - 3, h - 17, 9, 0, t.accent, "folio");
     if (pages.length > 1 && t.repeatHeading) {
-      text(t.shortTitle || d.title, m, y + 10, 10, 1, t.ink, "");
+      text(t.shortTitle || d.title, left, y + 10, 10, 1, t.ink, "");
       y += 20;
     }
     columnY = y;
     for (const op of p.ops) op.furniture = true;
+    if (!isVerso() && pendingFacing.length) {
+      const queued = pendingFacing.splice(0, pendingFacing.length);
+      for (const item of queued) {
+        const from = p.ops.length;
+        const nx = left;
+        const ny = y;
+        box(nx, ny, item.nw, item.height, item.spec.paper || "#ede7d9");
+        p.ops.at(-1).opacity = item.spec.opacity ?? 1;
+        box(nx, ny, 1.6, item.height, t.accent);
+        drawNoteLines(item.richLines, nx + 8, ny + 13, item.lh, item.fs, item.face, item.spec.color || t.ink, item.n.id);
+        for (const op of p.ops.slice(from)) op.note = item.n.id;
+        y += item.height + 10;
+        columnY = Math.max(columnY, y);
+      }
+    }
   }
   function advanceRegion() {
     if (column + 1 >= columns) return page();
     column++;
-    left = m + column * (avail + channel);
+    left = pageLeftBase() + column * (avail + channel);
     y = columnY;
     side = 0;
     floatEnd = 0;
@@ -530,7 +594,8 @@ export function compose(d: any, s: any): Page[] {
     text(label, left + (floatLeft ? side : 0), y + 5, 8, 1, t.accent, "", 1.2);
     y += 17;
     const titleSize = t.titleSize || (d.structure === "flow" ? 34 : 25);
-    for (const l of measure(d.title, avail - side, 1, titleSize)) {
+    const displayHeading = d.heading || d.title;
+    for (const l of measure(displayHeading, avail - side, 1, titleSize)) {
       ensure(titleSize + 6);
       text(
         l,
@@ -544,18 +609,74 @@ export function compose(d: any, s: any): Page[] {
       y += titleSize * 1.14;
     }
     y += 13;
+    // Prevent column 2 on page 1 from jumping back up over the opener image & heading.
+    if (pages.length === 1) columnY = Math.max(columnY, y);
   }
-  const noteMode = (n: any) =>
-    t.notes?.[n.id]?.mode ||
-    s.design[d.id]?.noteMode ||
-    s.templates[t.template]?.noteMode ||
-    s.templates[d.kind]?.noteMode ||
-    s.settings?.sectionStyles?.[d.group_id || d.group]?.noteMode ||
-    s.settings?.volumeStyles?.[d.printVolume]?.noteMode ||
-    ({ margin: "margin", inline: "inline", popout: "overlay" } as any)[
-      n.display
-    ] ||
-    t.noteMode;
+  const noteMode = (n: any) => {
+    const spec = t.notes?.[n.id];
+    if (spec?.mode) return spec.mode;
+    if (spec?.pinned) {
+      return (
+        ({ margin: "margin", inline: "inline", popout: "overlay" } as any)[
+          n.display
+        ] || "inline"
+      );
+    }
+    return (
+      s.design[d.id]?.noteMode ||
+      s.templates[t.template]?.noteMode ||
+      s.templates[d.kind]?.noteMode ||
+      s.settings?.sectionStyles?.[d.group_id || d.group]?.noteMode ||
+      s.settings?.volumeStyles?.[d.printVolume]?.noteMode ||
+      ({ margin: "margin", inline: "inline", popout: "overlay" } as any)[
+        n.display
+      ] ||
+      t.noteMode
+    );
+  };
+  function wrapRichNote(raw: string, limit: number, baseFace: number, fs: number): StyledToken[][] {
+    const toks = parseInlineWords(raw, baseFace);
+    const lines: StyledToken[][] = [];
+    let cur: StyledToken[] = [];
+    let curW = 0;
+    const sp = width(" ", baseFace, fs);
+    for (const tok of toks) {
+      const tw = width(tok.text, tok.font, fs);
+      const gapW = cur.length && !tok.joinPrev ? sp : 0;
+      if (cur.length && !tok.joinPrev && curW + gapW + tw > limit) {
+        lines.push(cur);
+        cur = [{ ...tok, joinPrev: false }];
+        curW = tw;
+      } else {
+        cur.push(tok);
+        curW += gapW + tw;
+      }
+    }
+    if (cur.length) lines.push(cur);
+    return lines;
+  }
+  function drawNoteLines(
+    richLines: StyledToken[][],
+    startX: number,
+    startY: number,
+    lh: number,
+    fs: number,
+    baseFace: number,
+    color: string,
+    noteId: string,
+  ) {
+    const sp = width(" ", baseFace, fs);
+    richLines.forEach((tokens, i) => {
+      let cx = startX;
+      const cy = startY + i * lh;
+      for (let ti = 0; ti < tokens.length; ti++) {
+        const tok = tokens[ti];
+        if (ti > 0 && !tok.joinPrev) cx += sp;
+        text(tok.text, cx, cy, fs, tok.font, color, noteId);
+        cx += width(tok.text, tok.font, fs);
+      }
+    });
+  }
   const numbers = new Map(
     (d.allNotes || d.notes)
       .filter((n: any) => ["foot", "end"].includes(noteMode(n)))
@@ -599,29 +720,24 @@ export function compose(d: any, s: any): Page[] {
     const face = spec.font ?? 2,
       fs = spec.size || (inMargin ? 8 : 9.3),
       lh = fs * 1.35,
-      ls = measure(
+      rawNoteText =
         (["foot", "end"].includes(mode) ? numbers.get(n.id) + ". " : "") +
-          clean(n.text),
-        nw - 16,
-        face,
-        fs,
-      );
+        String(n.text || ""),
+      richLines = wrapRichNote(rawNoteText, nw - 16, face, fs);
     if (
       spec.split &&
       ["inline", "end", "foot"].includes(mode) &&
-      ls.length * lh + 19 > h - 2 * m - 30
+      richLines.length * lh + 19 > h - 2 * m - 30
     ) {
       const limit = Math.max(1, Math.floor((h - 2 * m - 60) / lh));
-      for (let i = 0; i < ls.length; i += limit) {
+      for (let i = 0; i < richLines.length; i += limit) {
         if (i || y > m + 12) page();
-        const lines = ls.slice(i, i + limit),
+        const lines = richLines.slice(i, i + limit),
           height = lh * lines.length + 19;
         const ny = mode === "foot" ? h - m - height : y,
           from = p.ops.length;
         box(m, ny, nw, height, spec.paper || "#ede7d9");
-        lines.forEach((l, j) =>
-          text(l, m + 8, ny + 13 + lh * j, fs, face, spec.color || t.ink, n.id),
-        );
+        drawNoteLines(lines, m + 8, ny + 13, lh, fs, face, spec.color || t.ink, n.id);
         for (const op of p.ops.slice(from)) {
           op.note = n.id;
           op.footnote = mode === "foot";
@@ -632,7 +748,7 @@ export function compose(d: any, s: any): Page[] {
       }
       return;
     }
-    const height = ls.length * lh + 19;
+    const height = richLines.length * lh + 19;
     let nx = left,
       ny = y;
     const gap = spec.gap ?? 6;
@@ -674,10 +790,10 @@ export function compose(d: any, s: any): Page[] {
         );
     }
     if (mode === "facing") {
-      if (((d.firstFolio || 1) + pages.length - 1) % 2 === 0) {
-        page();
-        ny = y;
-        y += height + 10;
+      if (isVerso()) {
+        // Queue for the facing recto without forcing an unnatural page break mid-prose.
+        pendingFacing.push({ n, spec, nw, height, face, fs, lh, richLines });
+        return;
       } else {
         const facing = pages.at(-2);
         if (facing) {
@@ -697,16 +813,15 @@ export function compose(d: any, s: any): Page[] {
             p = facing;
             const begin = p.ops.length;
             box(m, bottom, nw, height, spec.paper || "#ede7d9");
-            ls.forEach((l, i) =>
-              text(
-                l,
-                m + 8,
-                bottom + 13 + lh * i,
-                fs,
-                face,
-                spec.color || t.ink,
-                n.id,
-              ),
+            drawNoteLines(
+              richLines,
+              m + 8,
+              bottom + 13,
+              lh,
+              fs,
+              face,
+              spec.color || t.ink,
+              n.id,
             );
             for (const o of p.ops.slice(begin)) o.note = n.id;
             p = saved;
@@ -730,10 +845,11 @@ export function compose(d: any, s: any): Page[] {
           clearance: spec.clearance ?? 7,
         });
     } else if (inMargin) {
-      nx = w - m - nw;
+      nx = isVerso() ? m : w - m - nw;
       ny = Math.max(marginY, Math.min(y - lead, h - m - height));
       if (ny + height > h - m) {
         page();
+        nx = isVerso() ? m : w - m - nw;
         ny = y;
       }
       marginY = ny + height + gap;
@@ -802,15 +918,14 @@ export function compose(d: any, s: any): Page[] {
       });
     }
     box(nx, ny, 1.6, height, t.accent);
-    ls.forEach((l, i) =>
-      text(l, nx + 8, ny + 13 + i * lh, fs, face, spec.color || t.ink, n.id),
-    );
+    drawNoteLines(richLines, nx + 8, ny + 13, lh, fs, face, spec.color || t.ink, n.id);
     for (const op of p.ops.slice(from)) {
       op.note = n.id;
       if (mode === "foot") op.footnote = true;
     }
   }
   const mounted = new Set<string>();
+  const mountedNotes = new Map<string, any[]>();
   function mount(children: any[]) {
     for (const child of children) {
       if (child.sourcePart) {
@@ -824,9 +939,14 @@ export function compose(d: any, s: any): Page[] {
   mount(t.layers || []);
   for (const part of d.parts) {
     if (mounted.has(part.id)) {
-      for (const n of notes.filter((o: any) => matches(part, o))) {
-        note(n);
-        notes = notes.filter((o: any) => o !== n);
+      const boundNotes = notes.filter((o: any) =>
+        t.notes?.[o.id]?.anchorPart
+          ? t.notes[o.id].anchorPart === part.id
+          : matches(part, o),
+      );
+      if (boundNotes.length) {
+        mountedNotes.set(part.id, boundNotes);
+        notes = notes.filter((o: any) => !boundNotes.includes(o));
       }
       continue;
     }
@@ -1000,16 +1120,26 @@ export function compose(d: any, s: any): Page[] {
         }
         continue;
       }
-      const words = styledTokens ? styledTokens.map((tok) => tok.text) : content.split(/\s+/).filter(Boolean);
-      const wordFonts = styledTokens ? styledTokens.map((tok) => tok.font) : words.map(() => f);
+      const words = styledTokens
+        ? styledTokens.map((tok) => tok.text)
+        : content.split(/\s+/).filter(Boolean);
+      const wordFonts = styledTokens
+        ? styledTokens.map((tok) => tok.font)
+        : words.map(() => f);
+      const wordJoins = styledTokens
+        ? styledTokens.map((tok) => !!tok.joinPrev)
+        : words.map(() => false);
       if (!words.length) {
         idx++;
         if (verse) y += lh;
       }
+      const recipeFor = (wf: number): Recipe | undefined =>
+        recipe ? (wf === f ? recipe : { ...recipe, axes: undefined }) : undefined;
       const measureStyled = (value: string, wordIndex: number) => {
         const wf = wordIndex >= 0 ? (wordFonts[wordIndex] ?? f) : f;
-        return recipe
-          ? measureRun(value, wf, size, tracking, wf === f ? recipe : { ...recipe, axes: undefined })
+        const r = recipeFor(wf);
+        return r
+          ? measureRun(value, wf, size, tracking, r)
           : width(value, wf, size, tracking);
       };
       let start = 0;
@@ -1028,18 +1158,20 @@ export function compose(d: any, s: any): Page[] {
               size,
               tracking,
               measureStyled,
+              wordJoins,
             )
           : null;
       const length = (word: string, offset: number, wordIndex = -1) =>
         hasExplicitLetters
           ? graphemes(word).reduce((sum, c, i) => {
               const l = a.letters[offset + i] || {};
-              return (
-                sum +
-                width(c, l.font ?? f, l.size || size, tracking) *
-                  (l.scale || 1) +
-                (l.kern || 0)
-              );
+              const gf = l.font ?? f;
+              const gs = l.size || size;
+              const gr = recipeFor(gf);
+              const baseW = gr
+                ? measureRun(c, gf, gs, tracking, gr)
+                : width(c, gf, gs, tracking);
+              return sum + baseW * (l.scale || 1) + (l.kern || 0);
             }, 0)
           : measureStyled(word, wordIndex);
       while (start < words.length) {
@@ -1082,11 +1214,12 @@ export function compose(d: any, s: any): Page[] {
           let end = start,
             len = 0,
             pos = idx;
-          const usePlan = !a.hyphenate && slotsForLine.length === 1 && plan;
-          while (end < (usePlan ? plan[start] || words.length : words.length)) {
-            const sp = end === start ? 0 : length(" ", pos++, -1);
+          const usePlan = slotsForLine.length === 1 && plan && plan[start] > start;
+          const plannedStop = usePlan ? plan[start] : words.length;
+          while (end < plannedStop) {
+            const sp = end === start || wordJoins[end] ? 0 : length(" ", pos++, -1);
             const n = length(words[end], pos, end);
-            if (end > start && len + sp + n > max) break;
+            if (end > start && !wordJoins[end] && len + sp + n > max) break;
             len += sp + n;
             pos += hasExplicitLetters
               ? graphemes(words[end++]).length
@@ -1113,35 +1246,48 @@ export function compose(d: any, s: any): Page[] {
             !hasExplicitLetters &&
             !verse &&
             streak < 2 &&
-            (!a.language || a.language.startsWith("en"))
+            (!a.language || a.language.startsWith("en")) &&
+            (len > max || (end < words.length && max - len > max * 0.22))
           ) {
             const split = len > max ? start : end;
             const word = words[split];
             if (word && word.length > 5) {
               const wf = wordFonts[split] ?? f;
               const segments = hyphenator.hyphenate(word);
-              const prefixWidth = split === start ? 0 : len + measureWord(" ");
+              const prefixWidth =
+                split === start ? 0 : len + (wordJoins[split] ? 0 : measureWord(" "));
               for (let n = segments.length - 1; n > 0; n--) {
                 const prefix = segments.slice(0, n).join("") + "-";
-                if (prefixWidth + width(prefix, wf, size, tracking) <= max) {
+                const pw = recipeFor(wf)
+                  ? measureRun(prefix, wf, size, tracking, recipeFor(wf)!)
+                  : width(prefix, wf, size, tracking);
+                if (prefixWidth + pw <= max) {
                   words.splice(split, 1, prefix, segments.slice(n).join(""));
                   wordFonts.splice(split, 1, wf, wf);
-                  len = prefixWidth + width(prefix, wf, size, tracking);
+                  wordJoins.splice(split, 1, wordJoins[split], false);
+                  len = prefixWidth + pw;
                   end = split + 1;
                   break;
                 }
               }
             }
           }
-          const line = words.slice(start, end).join(" ");
+          let line = "";
+          for (let wi = start; wi < end; wi++) {
+            line += (wi > start && !wordJoins[wi] ? " " : "") + words[wi];
+          }
           streak = line.endsWith("-") ? streak + 1 : 0;
           const align =
             (end === words.length ? a.lastAlign : undefined) ??
             a.align ??
             (verse ? "center" : heading ? "left" : t.align);
+          let spaceCount = 0;
+          for (let wi = start + 1; wi < end; wi++) {
+            if (!wordJoins[wi]) spaceCount++;
+          }
           const extra =
-            align === "justify" && end < words.length && end - start > 1
-              ? (max - len) / (end - start - 1)
+            align === "justify" && end < words.length && spaceCount > 0
+              ? (max - len) / spaceCount
               : 0;
           let x =
             region.x +
@@ -1157,14 +1303,18 @@ export function compose(d: any, s: any): Page[] {
           if (hasExplicitLetters) {
             for (const c of graphemes(line)) {
               const l = a.letters[idx++] || {};
+              const gf = l.font ?? f;
+              const gs = l.size || size;
               text(
                 c,
                 x,
                 y + size - (l.raise || 0),
-                l.size || size,
-                l.font ?? f,
+                gs,
+                gf,
                 l.color || ink,
                 part.id,
+                tracking,
+                recipeFor(gf),
               );
               if (l.outline && c.trim()) p!.ops.at(-1).outline = l.outline;
               if ((l.angle || l.scale) && c.trim())
@@ -1184,14 +1334,15 @@ export function compose(d: any, s: any): Page[] {
             if (extra > 0 || mixedFonts) {
               const spaceW = measureWord(" ") + extra;
               for (let wi = start; wi < end; wi++) {
+                if (wi > start && !wordJoins[wi]) x += spaceW;
                 const wf = wordFonts[wi] ?? f;
                 const wText = words[wi];
-                text(wText, x, y + size, size, wf, ink, part.id, tracking, wf === f ? recipe : undefined);
-                x += measureStyled(wText, wi) + (wi + 1 < end ? spaceW : 0);
+                text(wText, x, y + size, size, wf, ink, part.id, tracking, recipeFor(wf));
+                x += measureStyled(wText, wi);
               }
             } else {
               const wf = wordFonts[start] ?? f;
-              text(line, x, y + size, size, wf, ink, part.id, tracking, wf === f ? recipe : undefined);
+              text(line, x, y + size, size, wf, ink, part.id, tracking, recipeFor(wf));
             }
           }
           for (const o of p!.ops.slice(from)) {
@@ -1312,6 +1463,7 @@ export function compose(d: any, s: any): Page[] {
     }
   }
   for (const n of notes) note(n, true);
+  if (pendingFacing.length) page();
   collecting = false;
   if (ends.length) {
     ensure(44);
@@ -1354,12 +1506,14 @@ export function compose(d: any, s: any): Page[] {
         clip: a.clip,
       },
     ];
+    let mountedPartId = "";
     if (a.sourcePart) {
       const src = d.parts.find((v: any) => v.id === a.sourcePart);
       if (!src) {
         p.issues.push("Missing layer source · " + a.sourcePart);
         return;
       }
+      mountedPartId = src.id;
       a = { ...a, text: clean(src.body), id: src.id };
     }
     if (a.missing) {
@@ -1375,7 +1529,7 @@ export function compose(d: any, s: any): Page[] {
         text(
           line,
           x,
-          y + i * fs * (a.leading || 1.25),
+          y + fs + i * fs * (a.leading || 1.25),
           fs,
           face,
           a.color || t.ink,
@@ -1392,6 +1546,28 @@ export function compose(d: any, s: any): Page[] {
         opacity: a.opacity,
         gradient: a.gradient,
       });
+    if (mountedPartId && mountedNotes.has(mountedPartId)) {
+      let noteY = y + (a.h || (a.size || 12) * 1.5) + 6;
+      const nw = a.w || Math.min(avail, 180);
+      for (const mn of mountedNotes.get(mountedPartId)!) {
+        const spec = t.notes?.[mn.id] || {};
+        const face = spec.font ?? 2;
+        const fs = spec.size || 8.5;
+        const lh = fs * 1.35;
+        const richLines = wrapRichNote(String(mn.text || ""), nw - 16, face, fs);
+        const nh = richLines.length * lh + 16;
+        const nf = p.ops.length;
+        box(x, noteY, nw, nh, spec.paper || "#ede7d9");
+        p.ops.at(-1).opacity = spec.opacity ?? 1;
+        box(x, noteY, 1.6, nh, t.accent);
+        drawNoteLines(richLines, x + 8, noteY + 12, lh, fs, face, spec.color || t.ink, mn.id);
+        for (const op of p.ops.slice(nf)) {
+          Object.assign(op, { transforms, note: mn.id, layer: a.id });
+        }
+        noteY += nh + 6;
+      }
+      mountedNotes.delete(mountedPartId);
+    }
     if (a.border && a.h && a.w) {
       const n = a.border,
         c = a.stroke || t.accent;
@@ -1474,11 +1650,17 @@ export function compose(d: any, s: any): Page[] {
           op.page_id = original.page_id || d.page_id;
           op.part_id = op.part;
           if (op.text) {
-            const value = displayText(original.body),
-              at = value.indexOf(op.text, cursors.get(op.part) || 0);
+            const value = displayText(original.body);
+            const cur = cursors.get(op.part) || 0;
+            let needle = op.text;
+            let at = value.indexOf(needle, cur);
+            if (at < 0 && needle.endsWith("-")) {
+              needle = needle.slice(0, -1);
+              at = value.indexOf(needle, cur);
+            }
             if (at >= 0) {
               op.start = at;
-              op.end = at + op.text.length;
+              op.end = at + needle.length;
               cursors.set(op.part, op.end);
             }
           }
@@ -1487,14 +1669,29 @@ export function compose(d: any, s: any): Page[] {
       if (op.asset) op.asset_id = op.candidate || op.asset;
       if (op.asset || op.part) op.placement_id = d.placement_id || d.id;
     }
-    for (const a of pg.ops)
-      if (
+    for (const a of pg.ops) {
+      if (a.transforms?.length && a.w && (a.h || a.size)) {
+        const corners = [
+          [a.x, a.y],
+          [a.x + a.w, a.y],
+          [a.x + a.w, a.y + (a.h || 0)],
+          [a.x, a.y + (a.h || 0)],
+        ].map(([cx, cy]) => transformPoint(cx, cy, a.transforms));
+        if (
+          corners.some(
+            ([cx, cy]) =>
+              cx < -t.bleed || cx > w + t.bleed + 1 || cy < -t.bleed || cy > h + t.bleed,
+          )
+        )
+          pg.issues.push("Outside trim");
+      } else if (
         a.x < -t.bleed ||
         a.x + a.w > w + t.bleed + 1 ||
         a.y < -t.bleed ||
         a.y + (a.h || 0) > h + t.bleed
       )
         pg.issues.push("Outside trim");
+    }
     pg.occupied = pg.ops.reduce(
       (n, o) =>
         o.furniture || o.footnote
@@ -1598,16 +1795,19 @@ function drawContent(ctx: any, a: any, img?: any) {
       ctx.closePath();
       ctx.clip();
     }
-    ctx.filter =
-      "brightness(" +
-      (g.brightness ?? 1) +
-      ") contrast(" +
-      (g.contrast ?? 1) +
-      ") saturate(" +
-      (g.saturate ?? 1) +
-      ") hue-rotate(" +
-      (g.hue || 0) +
-      "deg)";
+    const pixelGrade = needsPixelGrade(g);
+    if (!pixelGrade) {
+      ctx.filter =
+        "brightness(" +
+        (g.brightness ?? 1) +
+        ") contrast(" +
+        (g.contrast ?? 1) +
+        ") saturate(" +
+        (g.saturate ?? 1) +
+        ") hue-rotate(" +
+        (g.hue || 0) +
+        "deg)";
+    }
     ctx.globalAlpha *= g.opacity ?? 1;
     ctx.translate(a.x + a.w / 2, a.y + a.h / 2);
     ctx.scale(g.flip ? -1 : 1, 1);
@@ -1615,16 +1815,7 @@ function drawContent(ctx: any, a: any, img?: any) {
     const turn = g.rotate % 180 === 90,
       fw = turn ? a.h : a.w,
       fh = turn ? a.w : a.h;
-    if (
-      g.exposure ||
-      g.temperature ||
-      g.tint ||
-      g.shadows ||
-      g.highlights ||
-      g.sharpen ||
-      g.curve ||
-      g.local?.length
-    ) {
+    if (pixelGrade) {
       const scale = Math.max(
         0.1,
         Math.hypot(ctx.getTransform().a, ctx.getTransform().b),
@@ -1663,11 +1854,26 @@ export function shade(a: string, b: string, t: number) {
       .join("")
   );
 }
-export async function paint(c: any, p: Page, load: any, scale = 1) {
-  c.width = Math.round(p.w * scale);
-  c.height = Math.round(p.h * scale);
+export async function paint(
+  c: any,
+  p: Page,
+  load: any,
+  scale = 1,
+  opts?: { bleed?: number; cropMarks?: boolean },
+) {
+  const bleed = opts?.bleed || 0;
+  const markPad = opts?.cropMarks ? 18 : 0;
+  const pad = bleed + markPad;
+  c.width = Math.round((p.w + pad * 2) * scale);
+  c.height = Math.round((p.h + pad * 2) * scale);
   const ctx = c.getContext("2d");
   ctx.scale(scale, scale);
+  if (pad > 0) {
+    ctx.fillStyle = "#e5e3dc";
+    ctx.fillRect(0, 0, p.w + pad * 2, p.h + pad * 2);
+    ctx.save();
+    ctx.translate(pad, pad);
+  }
   for (const op of p.ops) {
     let img;
     if (op.asset)
@@ -1684,6 +1890,32 @@ export async function paint(c: any, p: Page, load: any, scale = 1) {
       ctx.restore();
     } else draw(ctx, op, img);
     img?.close?.();
+  }
+  if (pad > 0) {
+    if (bleed > 0) {
+      ctx.strokeStyle = "rgba(180, 60, 40, 0.45)";
+      ctx.lineWidth = 0.5;
+      ctx.setLineDash([3, 3]);
+      ctx.strokeRect(0, 0, p.w, p.h);
+      ctx.setLineDash([]);
+    }
+    if (opts?.cropMarks) {
+      ctx.strokeStyle = "#111";
+      ctx.lineWidth = 0.35;
+      for (const cx of [0, p.w]) {
+        for (const cy of [0, p.h]) {
+          const sx = cx ? 1 : -1;
+          const sy = cy ? 1 : -1;
+          ctx.beginPath();
+          ctx.moveTo(cx + sx * (bleed + 2), cy);
+          ctx.lineTo(cx + sx * (bleed + 15), cy);
+          ctx.moveTo(cx, cy + sy * (bleed + 2));
+          ctx.lineTo(cx, cy + sy * (bleed + 15));
+          ctx.stroke();
+        }
+      }
+    }
+    ctx.restore();
   }
 }
 
@@ -1749,7 +1981,28 @@ export function bindDocument(d: any, s: any) {
 }
 // Splits only the edition view. Source passages and their IDs remain intact.
 export function arrange(docs: any[], s: any) {
-  docs = docs.map((d) => bindDocument(d, s));
+  docs = docs.map((d) => {
+    const bound = bindDocument(d, s);
+    const range = s.design?.[d.id]?.partRange;
+    if (Array.isArray(range) && range.length === 2) {
+      const [startId, endId] = range;
+      const from = startId ? bound.parts.findIndex((p: any) => p.id === startId) : 0;
+      const to = endId
+        ? bound.parts.findIndex((p: any) => p.id === endId)
+        : bound.parts.length - 1;
+      if (from >= 0 && to >= from) {
+        const sliced = bound.parts.slice(from, to + 1);
+        const ids = new Set(sliced.map((p: any) => p.id));
+        return {
+          ...bound,
+          parts: sliced,
+          notes: bound.notes.filter((n: any) => !n.part_id || ids.has(n.part_id)),
+          allNotes: bound.notes,
+        };
+      }
+    }
+    return bound;
+  });
   const children = new Map<string, any[]>();
   for (const child of docs) {
     const at = s.design[child.id]?.insertAfter;

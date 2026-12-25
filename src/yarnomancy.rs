@@ -32,7 +32,14 @@ fn is_signed_s3(url: &str) -> bool {
     })
 }
 
-async fn post_json(route: &str, params: &V) -> Res {
+fn resolve_token(bearer: Option<&str>) -> Option<String> {
+    if let Some(t) = bearer.map(str::trim).filter(|t| !t.is_empty()) {
+        return Some(t.to_string());
+    }
+    env::var("YARN_TOKEN").ok().filter(|t| !t.is_empty())
+}
+
+async fn post_json(route: &str, params: &V, bearer: Option<&str>) -> Res {
     let base = api_base()?;
     let body = serde_json::to_vec(params).map_err(|e| e.to_string())?;
     if body.len() > 768 * 1024 {
@@ -43,9 +50,7 @@ async fn post_json(route: &str, params: &V) -> Res {
         .post(format!("{base}/{route}"))
         .header("content-type", "application/json")
         .body(body);
-    if let Ok(token) = env::var("YARN_TOKEN")
-        && !token.is_empty()
-    {
+    if let Some(token) = resolve_token(bearer) {
         req = req.bearer_auth(token);
     }
     let resp = req.send().await.map_err(|e| e.to_string())?;
@@ -83,15 +88,13 @@ async fn post_json(route: &str, params: &V) -> Res {
     Ok(result)
 }
 
-pub async fn fetch_asset(asset: &str) -> Result<(String, Vec<u8>), String> {
+pub async fn fetch_asset(asset: &str, bearer: Option<&str>) -> Result<(String, Vec<u8>), String> {
     let base = api_base()?;
     let root = base.strip_suffix("/api").unwrap_or(&base);
     let http = client()?;
     let url = format!("{root}/assets/{}", encode_segment(asset));
     let mut req = http.get(url);
-    if let Ok(token) = env::var("YARN_TOKEN")
-        && !token.is_empty()
-    {
+    if let Some(token) = resolve_token(bearer) {
         req = req.bearer_auth(token);
     }
     let resp = req
@@ -123,9 +126,9 @@ pub async fn fetch_asset(asset: &str) -> Result<(String, Vec<u8>), String> {
     Ok((mime, bytes))
 }
 
-pub async fn pull(edition: &str) -> Res {
+pub async fn pull(edition: &str, bearer: Option<&str>) -> Res {
     let op = env::var("YARN_EXPORT_OP").unwrap_or_else(|_| "read_edition".to_string());
-    let result = post_json(&op, &json!({"edition": edition})).await?;
+    let result = post_json(&op, &json!({"edition": edition}), bearer).await?;
     if op == "read_edition" {
         package(&result)
     } else {
@@ -133,8 +136,14 @@ pub async fn pull(edition: &str) -> Res {
     }
 }
 
-pub async fn push(edition: &str, source: &str, proposal: &V, actor: &str) -> Res {
-    let mut b = pull(edition).await?;
+pub async fn push(
+    edition: &str,
+    source: &str,
+    proposal: &V,
+    actor: &str,
+    bearer: Option<&str>,
+) -> Res {
+    let mut b = pull(edition, bearer).await?;
     let doc_id = key(proposal, "id")?;
     let target_part_id = key(&proposal["part"], "id")?;
     let new_body = key(proposal, "body")?;
@@ -180,9 +189,10 @@ pub async fn push(edition: &str, source: &str, proposal: &V, actor: &str) -> Res
             "part": full,
             "summary": summary
         }),
+        bearer,
     )
     .await?;
-    b = pull(edition).await?;
+    b = pull(edition, bearer).await?;
     if !b["docs"][doc_id]["parts"].as_array().is_some_and(|arr| {
         arr.iter()
             .any(|x| x["id"] == target_part_id && x["body"] == new_body)
@@ -308,37 +318,92 @@ pub fn package(response: &V) -> Res {
             continue;
         }
         let mut seen_art = HashSet::new();
+        for part in page["parts"].as_array().into_iter().flatten() {
+            for cand in part["candidates"].as_array().into_iter().flatten() {
+                if let Some(c) = cand.as_str().filter(|s| !s.is_empty()) {
+                    art.push(c.to_string());
+                }
+            }
+        }
         art.retain(|a| seen_art.insert(a.clone()));
         let title = page["title"]
             .as_str()
             .filter(|s| !s.is_empty())
             .or_else(|| (!parent_title.is_empty()).then_some(parent_title))
             .unwrap_or(kind);
+        let heading = page["heading"]
+            .as_str()
+            .or_else(|| page["fields"]["heading"].as_str())
+            .filter(|s| !s.is_empty() && *s != title);
+        let group_id = place["parent"].as_str().unwrap_or("");
         let structure = page["fields"]["structure"].as_str().unwrap_or("work");
         let form = page["fields"]["form"].as_str().unwrap_or("prose");
+        let mut index_terms: Vec<V> = vec![json!(title)];
+        for list_key in ["aliases", "tags"] {
+            for item in page[list_key].as_array().into_iter().flatten() {
+                if let Some(s) = item.as_str().filter(|s| !s.is_empty()) {
+                    index_terms.push(json!(s));
+                }
+            }
+        }
         ordered_ids.push(oid.to_string());
-        docs.insert(
-            oid.to_string(),
-            json!({
-                "id": oid,
-                "placement_id": oid,
-                "page_id": page["id"],
-                "group": parent_title,
-                "title": title,
-                "kind": kind,
-                "structure": structure,
-                "form": form,
-                "parts": parts,
-                "notes": notes,
-                "slots": slots,
-                "art": art
-            }),
-        );
+        let mut doc_obj = json!({
+            "id": oid,
+            "placement_id": oid,
+            "page_id": page["id"],
+            "group": parent_title,
+            "group_id": group_id,
+            "title": title,
+            "kind": kind,
+            "structure": structure,
+            "form": form,
+            "parts": parts,
+            "notes": notes,
+            "slots": slots,
+            "art": art,
+            "indexTerms": index_terms
+        });
+        if let Some(h) = heading {
+            doc_obj["heading"] = json!(h);
+        }
+        if page["lineage"].is_array() {
+            doc_obj["lineage"] = page["lineage"].clone();
+        }
+        docs.insert(oid.to_string(), doc_obj);
     }
     let docs_val = V::Object(docs);
     let stamp_input = serde_json::to_vec(&json!([e["id"], e["head"], docs_val, ordered_ids]))
         .map_err(|err| err.to_string())?;
     let stamp = hex(&Sha256::digest(&stamp_input));
+    let (orders, volumes) = if let Some(vols) = book["volumes"].as_array()
+        && !vols.is_empty()
+        && vols
+            .iter()
+            .all(|v| v["order"].is_array() && v["title"].is_string())
+    {
+        let mut vo = vec![];
+        let mut vt = vec![];
+        for v in vols {
+            let list: Vec<V> = v["order"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|x| x.as_str().is_some_and(|id| docs_val.get(id).is_some()))
+                .cloned()
+                .collect();
+            if !list.is_empty() {
+                vo.push(json!(list));
+                vt.push(v["title"].clone());
+            }
+        }
+        if !vo.is_empty() {
+            (json!(vo), json!(vt))
+        } else {
+            (json!([ordered_ids]), json!([e["title"]]))
+        }
+    } else {
+        (json!([ordered_ids]), json!([e["title"]]))
+    };
     Ok(json!({
         "edition": e["id"],
         "head": e["head"],
@@ -346,8 +411,8 @@ pub fn package(response: &V) -> Res {
         "sha": stamp,
         "frozen": e["frozen"],
         "docs": docs_val,
-        "orders": [ordered_ids],
-        "volumes": [e["title"]]
+        "orders": orders,
+        "volumes": volumes
     }))
 }
 

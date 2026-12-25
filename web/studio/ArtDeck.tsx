@@ -12,11 +12,44 @@ import {
   Upload,
 } from "lucide-react";
 import { draw, style } from "../engine";
+import { computeEffectivePpi } from "../preflight";
 import { ContourEditor } from "../ContourEditor";
 import { loadBitmap, mediaUrl, send, uploadAsset } from "../api";
 import { config, request } from "../session";
 import { useStudio } from "../store";
 import { Scrubber, Segmented } from "./Scrubber";
+
+function FramedPreview({
+  asset,
+  grade,
+  aspect = 1.45,
+}: {
+  asset: string;
+  grade: any;
+  aspect?: number;
+}) {
+  const ref = useRef<HTMLCanvasElement>(null);
+  useEffect(() => {
+    let live = true;
+    loadBitmap(asset)
+      .then((img) => {
+        if (live && ref.current) {
+          const c = ref.current;
+          const ctx = c.getContext("2d")!;
+          ctx.clearRect(0, 0, c.width, c.height);
+          draw(ctx, { type: "image", grade, x: 0, y: 0, w: c.width, h: c.height }, img);
+        }
+        img.close();
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [asset, grade]);
+  const w = 148;
+  const h = Math.max(76, Math.min(180, Math.round(w / Math.max(0.5, aspect))));
+  return <canvas ref={ref} width={w} height={h} className="ab-canvas" />;
+}
 
 export function MediaImg({ src, alt = "", ...attrs }: any) {
   const ref = useRef<HTMLImageElement>(null);
@@ -209,7 +242,7 @@ function LocalDodgeBurn({
               <circle
                 cx={s.x * 260}
                 cy={s.y * 175}
-                r={s.radius * 220}
+                r={s.radius * 175}
                 fill={s.amount >= 0 ? "#ffffff22" : "#00000028"}
                 stroke={i === selectedIdx ? "#116c70" : "#ffffffbb"}
                 strokeWidth={i === selectedIdx ? 2 : 1.2}
@@ -336,6 +369,7 @@ export function ArtDeck({ activePage }: { activePage: any }) {
     selectedSlot,
     auditionAsset,
     cropMode,
+    assetDimensions,
     setSelectedSlot,
     setAuditionAsset,
     setCropMode,
@@ -347,6 +381,8 @@ export function ArtDeck({ activePage }: { activePage: any }) {
   const [mode, setMode] = useState<"grade" | "curves" | "dodge" | "contour" | "ab">("grade");
   const [splitOn, setSplitOn] = useState(false);
   const [compareB, setCompareB] = useState("");
+  const [contourNotice, setContourNotice] = useState(false);
+  const [fullResOpen, setFullResOpen] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
   const doc = book?.docs?.[docId];
@@ -397,6 +433,11 @@ export function ArtDeck({ activePage }: { activePage: any }) {
   }
 
   function selectCandidate(k: string) {
+    const prevAsset =
+      selectedSlot === "lead" ? t.image || doc.slots[0]?.asset : t.images?.[selectedSlot];
+    if (prevAsset && prevAsset !== k && t.placements?.[selectedSlot]?.contour?.length) {
+      setContourNotice(true);
+    }
     patchDoc(
       docId,
       selectedSlot === "lead" ? { image: k } : { images: { [selectedSlot]: k } },
@@ -404,6 +445,28 @@ export function ArtDeck({ activePage }: { activePage: any }) {
     );
     setAuditionAsset("");
   }
+
+  const dims = activeAsset ? assetDimensions[activeAsset] : undefined;
+  const ppi =
+    frameOp && dims
+      ? computeEffectivePpi(
+          frameOp,
+          dims.width,
+          dims.height,
+          Number(t.ppiBySlot?.[selectedSlot] ?? t.ppi ?? 300),
+        )
+      : null;
+  const effectiveCompareB =
+    compareB && candidates.includes(compareB)
+      ? compareB
+      : candidates.find((c) => c !== activeAsset) || activeAsset;
+  const gradeB = {
+    ...t.treatment,
+    ...t.frames?.[selectedSlot],
+    ...(t.slotFrames?.[selectedSlot]?.[effectiveCompareB] || t.frame?.[effectiveCompareB]),
+  };
+  const slotPlacement = t.placements?.[selectedSlot] || {};
+  const protectedAreas: number[][] = t.metadata?.[activeAsset]?.protectedAreas || [];
 
   async function onUploadFile(e: React.ChangeEvent<HTMLInputElement>) {
     const f = e.target.files?.[0];
@@ -455,11 +518,12 @@ export function ArtDeck({ activePage }: { activePage: any }) {
         />
       </div>
 
-      {/* Keyboard-navigable candidate filmstrip */}
+      {/* Keyboard-navigable & hover-live candidate filmstrip */}
       {candidates.length > 0 && (
         <div
           className="filmstrip"
           tabIndex={0}
+          onMouseLeave={() => setAuditionAsset("")}
           onKeyDown={(e) => {
             const idx = candidates.indexOf(activeAsset);
             if (e.key === "ArrowRight") {
@@ -481,17 +545,58 @@ export function ArtDeck({ activePage }: { activePage: any }) {
             <button
               key={k}
               className={`thumb ${k === activeAsset ? "active" : ""}`}
-              onMouseEnter={() => {
-                if (!auditionAsset) return;
-                setAuditionAsset(k);
-              }}
+              onMouseEnter={() => setAuditionAsset(k)}
               onClick={() => selectCandidate(k)}
-              title={`${k} · arrow keys audition, Enter commits`}
+              title={`${k} · hover or arrow keys audition, click/Enter commits`}
             >
               <MediaImg src={mediaUrl(k)} />
               <span>{t.favorites?.[k] ? "★" : i + 1}</span>
             </button>
           ))}
+        </div>
+      )}
+
+      {contourNotice && (
+        <div className="warn-line">
+          <span>Artwork replaced while custom contour is active.</span>
+          <button
+            className="ghost-sm"
+            onClick={() => {
+              patchDoc(docId, { placements: { [selectedSlot]: { contour: null } } }, "Clear contour");
+              setContourNotice(false);
+            }}
+          >
+            Reset
+          </button>
+          <button
+            className="ghost-sm"
+            onClick={() => {
+              setMode("contour");
+              setContourNotice(false);
+            }}
+          >
+            Retrace
+          </button>
+        </div>
+      )}
+
+      {activeAsset && ppi && (
+        <div className="row ppi-bar">
+          <small className={ppi.ok ? "ppi-ok" : "ppi-warn"}>
+            Effective PPI: {ppi.ppiX}×{ppi.ppiY} (min {ppi.threshold})
+          </small>
+          <button className="ghost-sm" onClick={() => setFullResOpen(!fullResOpen)}>
+            {fullResOpen ? "Hide original" : "Inspect full-res"}
+          </button>
+        </div>
+      )}
+
+      {fullResOpen && activeAsset && (
+        <div className="fullres-box">
+          <MediaImg src={mediaUrl(activeAsset, "art")} />
+          <small>
+            Original art · {dims ? `${dims.width}×${dims.height} px` : activeAsset}
+          </small>
         </div>
       )}
 
@@ -591,41 +696,149 @@ export function ArtDeck({ activePage }: { activePage: any }) {
           )}
 
           {mode === "contour" && (
-            frameOp ? (
-              <ContourEditor
-                frame={frameOp}
-                load={loadBitmap}
-                save={(patch: any) =>
-                  patchDoc(docId, { placements: { [selectedSlot]: patch } }, "Edit wrap contour")
-                }
-              />
-            ) : (
-              <p className="muted">Select a visible image frame on the spread to trace or shape its wrap contour.</p>
-            )
+            <div className="panel-stack">
+              <small className="section-head">Placement Mode</small>
+              <div className="row wrap-chips">
+                {(selectedSlot === "lead"
+                  ? (["block", "left", "right", "inner", "outer", "inset", "margin", "plate", "bleed", "background", "crossover", "none"] as const)
+                  : (["block", "left", "right", "inner", "outer", "plate"] as const)
+                ).map((wMode) => {
+                  const curMode = selectedSlot === "lead" ? t.wrap || "block" : slotPlacement.wrap || "block";
+                  return (
+                    <button
+                      key={wMode}
+                      className={curMode === wMode ? "active" : "outline"}
+                      onClick={() =>
+                        selectedSlot === "lead"
+                          ? patchDoc(docId, { wrap: wMode }, `Wrap ${wMode}`)
+                          : patchDoc(docId, { placements: { [selectedSlot]: { wrap: wMode } } }, `Slot wrap ${wMode}`)
+                      }
+                    >
+                      {wMode}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <small className="section-head">Wrap Clearance &amp; Offsets</small>
+              <div className="scrub-grid">
+                <Scrubber
+                  label="Clearance"
+                  value={Number(slotPlacement.clearance ?? 10)}
+                  min={0}
+                  max={48}
+                  step={1}
+                  unit=" pt"
+                  onStart={snapshotUndo}
+                  onChange={(clearance) =>
+                    patchDoc(docId, { placements: { [selectedSlot]: { clearance } } }, "Wrap clearance", false)
+                  }
+                />
+                {(["top", "right", "bottom", "left"] as const).map((edge) => (
+                  <Scrubber
+                    key={edge}
+                    label={edge}
+                    value={Number(slotPlacement.offsets?.[edge] ?? slotPlacement.clearance ?? 10)}
+                    min={0}
+                    max={48}
+                    step={1}
+                    unit=" pt"
+                    onStart={snapshotUndo}
+                    onChange={(v) =>
+                      patchDoc(
+                        docId,
+                        { placements: { [selectedSlot]: { offsets: { [edge]: v } } } },
+                        `Offset ${edge}`,
+                        false,
+                      )
+                    }
+                  />
+                ))}
+              </div>
+
+              {frameOp ? (
+                <ContourEditor
+                  frame={frameOp}
+                  load={loadBitmap}
+                  save={(patch: any) =>
+                    patchDoc(docId, { placements: { [selectedSlot]: patch } }, "Edit wrap contour")
+                  }
+                />
+              ) : (
+                <p className="muted">Select a visible image frame on the spread to trace or shape its wrap contour.</p>
+              )}
+
+              <small className="section-head">Protected Areas ({protectedAreas.length})</small>
+              <div className="row">
+                <button
+                  className="outline"
+                  onClick={() =>
+                    patchDoc(
+                      docId,
+                      {
+                        metadata: {
+                          [activeAsset]: {
+                            protectedAreas: [...protectedAreas, [0.25, 0.25, 0.5, 0.5]],
+                          },
+                        },
+                      },
+                      "Add protected area",
+                    )
+                  }
+                >
+                  <Plus /> Protect center region
+                </button>
+                {protectedAreas.length > 0 && (
+                  <button
+                    className="ghost-sm"
+                    onClick={() =>
+                      patchDoc(
+                        docId,
+                        { metadata: { [activeAsset]: { protectedAreas: [] } } },
+                        "Clear protected areas",
+                      )
+                    }
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+              {t.renditions?.[selectedSlot]?.[activeAsset] && (
+                <small>Registered rendition: {t.renditions[selectedSlot][activeAsset]}</small>
+              )}
+            </div>
           )}
 
           {mode === "ab" && (
             <div className="ab-grid">
               <div className="ab-card">
                 <small>Active · A</small>
-                <MediaImg src={mediaUrl(activeAsset)} />
+                <FramedPreview
+                  asset={activeAsset}
+                  grade={grade}
+                  aspect={frameOp ? frameOp.w / Math.max(1, frameOp.h) : 1.45}
+                />
               </div>
               <div className="ab-card">
                 <small>Compare · B</small>
-                <MediaImg src={mediaUrl(compareB || candidates.find((c) => c !== activeAsset) || activeAsset)} />
+                <FramedPreview
+                  asset={effectiveCompareB}
+                  grade={gradeB}
+                  aspect={frameOp ? frameOp.w / Math.max(1, frameOp.h) : 1.45}
+                />
                 <div className="ab-picks">
                   {candidates.map((c, i) => (
                     <button
                       key={c}
-                      className={(compareB || candidates[1]) === c ? "active" : ""}
+                      className={effectiveCompareB === c ? "active" : ""}
                       onClick={() => setCompareB(c)}
                     >
                       {i + 1}
                     </button>
                   ))}
                 </div>
-                {compareB && compareB !== activeAsset && (
-                  <button className="primary" onClick={() => selectCandidate(compareB)}>
+                {effectiveCompareB !== activeAsset && (
+                  <button className="primary" onClick={() => selectCandidate(effectiveCompareB)}>
                     Switch to B
                   </button>
                 )}

@@ -2,7 +2,8 @@ import fontkit from "@pdf-lib/fontkit";
 
 let sources: Uint8Array[] = [];
 const faces = new Map<string, any>(),
-  metrics = new Map<string, number>();
+  metrics = new Map<string, number>(),
+  shaped = new Map<string, ReturnType<typeof shapeRaw>>();
 export type Recipe = {
   features?: Record<string, boolean>;
   axes?: Record<string, number>;
@@ -12,15 +13,29 @@ export function registerFaces(bytes: ArrayBuffer[]) {
   sources = bytes.map((b) => new Uint8Array(b));
   faces.clear();
   metrics.clear();
+  shaped.clear();
 }
 export function faceAt(index: number, axes?: Recipe["axes"]): any {
   const key = JSON.stringify([index, axes]);
   if (!faces.has(key)) {
     if (!sources[index]) throw Error("Unknown typeface " + index);
-    const face =
-      axes && Object.keys(axes).length
-        ? faceAt(index).getVariation(axes)
-        : fontkit.create(sources[index]);
+    let face: any;
+    if (axes && Object.keys(axes).length) {
+      const base = faceAt(index);
+      const supported = base.variationAxes || {};
+      const validAxes: Record<string, number> = {};
+      for (const [tag, val] of Object.entries(axes)) {
+        if (tag in supported && typeof val === "number" && Number.isFinite(val)) {
+          validAxes[tag] = val;
+        }
+      }
+      face =
+        Object.keys(validAxes).length && typeof base.getVariation === "function"
+          ? base.getVariation(validAxes)
+          : base;
+    } else {
+      face = fontkit.create(sources[index]);
+    }
     faces.set(key, face);
   }
   return faces.get(key);
@@ -31,13 +46,15 @@ export function describe(index: number) {
   return {
     index,
     name: f.fullName,
+    family: f.familyName || f.fullName,
+    subfamily: f.subfamilyName || "",
     features: f.availableFeatures as string[],
     axes: f.variationAxes || {},
     permissions,
     restricted: !!(permissions.noEmbedding || permissions.bitmapOnly),
   };
 }
-export function shape(
+function shapeRaw(
   text: string,
   index: number,
   size: number,
@@ -55,17 +72,35 @@ export function shape(
   let x = 0;
   const glyphs = run.glyphs.map((g: any, i: number) => {
     const { xOffset, yOffset, xAdvance } = run.positions[i];
+    // Never add tracking to zero-advance combining marks.
+    const adv = xAdvance === 0 ? 0 : xAdvance * scale + tracking;
     const item = {
       id: g.id,
-      x: x + xOffset * scale,
-      y: -yOffset * scale,
-      advance: xAdvance * scale + tracking,
+      x: Math.round((x + xOffset * scale) * 1000) / 1000,
+      y: Math.round(-yOffset * scale * 1000) / 1000,
+      advance: adv,
       codePoints: g.codePoints,
     };
-    x += item.advance;
+    x += adv;
     return item;
   });
-  return { glyphs, w: x, scale, axes: recipe.axes };
+  return { glyphs, w: Math.round(x * 1000) / 1000, scale, axes: recipe.axes };
+}
+export function shape(
+  text: string,
+  index: number,
+  size: number,
+  tracking: number,
+  recipe: Recipe,
+) {
+  const key = JSON.stringify([text, index, size, tracking, recipe]);
+  if (shaped.size > 12000) shaped.clear();
+  let hit = shaped.get(key);
+  if (!hit) {
+    hit = shapeRaw(text, index, size, tracking, recipe);
+    shaped.set(key, hit);
+  }
+  return hit;
 }
 export function measureRun(
   value: string,

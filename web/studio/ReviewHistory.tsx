@@ -1,12 +1,22 @@
 import React, { useState } from "react";
-import { Check, GitBranch, MessageSquare, RotateCcw, Send, Trash2 } from "lucide-react";
+import {
+  AlertTriangle,
+  Check,
+  GitBranch,
+  GitCompare,
+  MessageSquare,
+  RefreshCw,
+  RotateCcw,
+  Send,
+  Trash2,
+} from "lucide-react";
 import { send } from "../api";
 import { useStudio } from "../store";
 import { MediaImg } from "./ArtDeck";
 import { Segmented } from "./Scrubber";
 
 export function ReviewPanel() {
-  const { book, draft, docId, openDoc, syncFromServer, setToast } = useStudio();
+  const { book, draft, branch, docId, openDoc, syncFromServer, setToast } = useStudio();
   const [filter, setFilter] = useState<"open" | "all">("open");
   const [replyFor, setReplyFor] = useState("");
   const [replyBody, setReplyBody] = useState("");
@@ -22,7 +32,7 @@ export function ReviewPanel() {
     if (!newBody.trim()) return;
     try {
       await send("comment_on_layout", { id: docId, body: newBody.trim() });
-      syncFromServer(await send("state"));
+      syncFromServer(await send("state", branch ? { alternative: branch } : {}));
       setNewBody("");
       setToast("Review direction posted");
     } catch (err: any) {
@@ -39,7 +49,7 @@ export function ReviewPanel() {
         body: replyBody.trim(),
         status: replyStatus,
       });
-      syncFromServer(await send("state"));
+      syncFromServer(await send("state", branch ? { alternative: branch } : {}));
       setReplyBody("");
       setReplyFor("");
       setToast(`Thread marked ${replyStatus}`);
@@ -62,82 +72,134 @@ export function ReviewPanel() {
       <div className="quick-comment">
         <textarea
           rows={2}
-          placeholder="Leave direction for agent (or Alt+drag on spread to pin a region)…"
+          placeholder="Add review direction for current work… (Alt+drag on canvas to pin a region)"
           value={newBody}
           onChange={(e) => setNewBody(e.target.value)}
         />
         <button className="primary" disabled={!newBody.trim()} onClick={postGeneral}>
-          <Send /> Post
+          <Send /> Post direction
         </button>
       </div>
 
-      {visible.map((t) => (
-        <div key={t.finding} className={`thread-card status-${t.status}`}>
-          <div className="row">
-            <button className="ghost-sm" onClick={() => t.id && openDoc(t.id)}>
-              <MessageSquare /> {book.docs[t.id]?.title || "Edition"}
-            </button>
-            <em className={`badge-${t.status}`}>{t.status}</em>
-          </div>
-          {t.originalProof && (
-            <div className="thread-proof">
-              <MediaImg src={t.originalProof} />
+      {!visible.length && (
+        <p className="empty">No {filter === "open" ? "open" : ""} review threads.</p>
+      )}
+
+      {visible.map((t) => {
+        const tg = t.currentTarget || t.target;
+        return (
+          <div key={t.finding} className={`thread-card status-${t.status}`}>
+            <div className="row">
+              <button
+                className="ghost-sm"
+                onClick={() => t.id && openDoc(t.id, tg?.page ?? 0)}
+              >
+                <MessageSquare /> {book.docs[t.id]?.title || "Publication"}
+                {tg?.page != null ? ` · p.${tg.page + 1}` : ""}
+              </button>
+              <em className={`badge ${t.status}`}>
+                {t.round ? `${t.round} · ` : ""}
+                {t.status}
+              </em>
             </div>
-          )}
-          {(t.replies || []).map((r: any) => (
-            <div key={r.id} className="reply-line">
-              <strong>{r.author}</strong>
-              <p>{r.body}</p>
-              {r.proof && (
-                <div className="thread-proof">
-                  <MediaImg src={r.proof} />
-                </div>
-              )}
-            </div>
-          ))}
-          {replyFor === t.finding ? (
-            <div className="reply-box">
-              <textarea
-                autoFocus
-                rows={2}
-                placeholder="Write reply…"
-                value={replyBody}
-                onChange={(e) => setReplyBody(e.target.value)}
-              />
-              <Segmented
-                value={replyStatus}
-                onChange={setReplyStatus}
-                options={[
-                  { value: "open", label: "Open" },
-                  { value: "ready", label: "Ready" },
-                  { value: "resolved", label: "Resolve" },
-                  { value: "rejected", label: "Reject" },
-                ]}
-              />
-              <div className="row">
-                <button className="outline" onClick={() => setReplyFor("")}>
-                  Cancel
-                </button>
-                <button className="primary" onClick={() => sendReply(t)}>
-                  Reply
-                </button>
+
+            {t.unresolved && (
+              <div className="warn-line">
+                <AlertTriangle /> Anchor needs attention: {t.unresolved}
               </div>
+            )}
+
+            {t.originalProof && (
+              <div className="proof-thumb">
+                <MediaImg src={t.originalProof} />
+              </div>
+            )}
+
+            <div className="replies">
+              {(t.replies || []).map((r: any) => (
+                <div key={r.id} className="reply">
+                  <strong>
+                    {r.author}
+                    {r.timestamp ? ` · ${new Date(r.timestamp).toLocaleDateString()}` : ""}
+                  </strong>
+                  <p>{r.body}</p>
+                  {r.change && (
+                    <small className="change-tag">
+                      Change: {typeof r.change === "string" ? r.change : JSON.stringify(r.change)}
+                    </small>
+                  )}
+                  {r.proof && (
+                    <div className="proof-thumb">
+                      <MediaImg src={r.proof} />
+                    </div>
+                  )}
+                </div>
+              ))}
             </div>
-          ) : (
-            <button className="ghost-sm" onClick={() => setReplyFor(t.finding)}>
-              Reply
-            </button>
-          )}
-        </div>
-      ))}
+
+            {replyFor === t.finding ? (
+              <div className="reply-box">
+                <textarea
+                  rows={2}
+                  autoFocus
+                  placeholder="Write reply…"
+                  value={replyBody}
+                  onChange={(e) => setReplyBody(e.target.value)}
+                />
+                <Segmented
+                  value={replyStatus}
+                  onChange={setReplyStatus}
+                  options={[
+                    { value: "open", label: "Open" },
+                    { value: "ready", label: "Ready" },
+                    { value: "resolved", label: "Resolved" },
+                    { value: "rejected", label: "Reject" },
+                  ]}
+                />
+                <div className="row">
+                  <button className="outline" onClick={() => setReplyFor("")}>
+                    Cancel
+                  </button>
+                  <button className="primary" onClick={() => sendReply(t)}>
+                    Send
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <button
+                className="outline"
+                onClick={() => {
+                  setReplyFor(t.finding);
+                  setReplyStatus(t.status === "open" ? "resolved" : "open");
+                }}
+              >
+                Reply
+              </button>
+            )}
+          </div>
+        );
+      })}
     </div>
   );
 }
 
-export function HistoryPanel() {
-  const { committed, draft, branch, docId, dirty, setBranch, syncFromServer, setToast } = useStudio();
+export function HistoryPanel({ compareExpanded = false }: { compareExpanded?: boolean }) {
+  const {
+    book,
+    committed,
+    draft,
+    branch,
+    docId,
+    dirty,
+    openDoc,
+    setBranch,
+    syncFromServer,
+    setToast,
+  } = useStudio();
   const [newAltName, setNewAltName] = useState("");
   const [impact, setImpact] = useState<any>(null);
+  const [visualCompare, setVisualCompare] = useState<{ before?: string; after?: string; delta?: number } | null>(null);
+  const [busy, setBusy] = useState(false);
 
   async function createAlt() {
     if (!newAltName.trim()) return;
@@ -164,15 +226,24 @@ export function HistoryPanel() {
       const fresh = await send("state", name ? { alternative: name } : {});
       setBranch(name, fresh);
       setImpact(null);
+      setVisualCompare(null);
     } catch (err: any) {
       setToast(err.message || String(err));
     }
   }
 
   async function runServerAction(op: string, extra: Record<string, any> = {}) {
+    setBusy(true);
     try {
       const res = await send(op, { expected: committed.revision, ...extra });
-      const fresh = await send("state", op === "accept_alternative" || op === "discard_alternative" ? {} : branch ? { alternative: branch } : {});
+      const fresh = await send(
+        "state",
+        op === "accept_alternative" || op === "discard_alternative"
+          ? {}
+          : branch
+            ? { alternative: branch }
+            : {},
+      );
       if (op === "accept_alternative" || op === "discard_alternative") {
         setBranch("", fresh);
       } else {
@@ -182,8 +253,35 @@ export function HistoryPanel() {
       return res;
     } catch (err: any) {
       setToast(err.message || String(err));
+    } finally {
+      setBusy(false);
     }
   }
+
+  async function runVisualCompare(altName: string) {
+    if (!docId) return;
+    setBusy(true);
+    try {
+      const [imp, beforeRender, afterRender] = await Promise.all([
+        send("layout_impact", { expected: committed.revision, alternative: altName }),
+        send("render_spread", { id: docId, page: 0 }),
+        send("render_spread", { id: docId, page: 0, alternative: altName }),
+      ]);
+      setImpact(imp);
+      setVisualCompare({
+        before: beforeRender.url,
+        after: afterRender.url,
+        delta: (afterRender.total || 0) - (beforeRender.total || 0),
+      });
+    } catch (err: any) {
+      setToast(err.message || String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const altInfo = branch ? draft.alternatives?.[branch] : null;
+  const needsRebase = altInfo && altInfo.base < committed.revision;
 
   return (
     <div className="panel-stack">
@@ -205,91 +303,147 @@ export function HistoryPanel() {
           {Object.entries(draft.alternatives || {}).map(([key, alt]: any) => (
             <div key={key} className="row alt-row">
               <button className="ghost-sm" onClick={() => switchAlt(key)}>
-                <GitBranch /> {alt.label} · r{alt.base}
+                <GitBranch /> {alt.label} · base r{alt.base}
               </button>
-              <button
-                className="ghost-sm"
-                title="Discard alternative"
-                onClick={() => runServerAction("discard_alternative", { alternative: key })}
-              >
-                <Trash2 />
-              </button>
+              <div className="row">
+                <button
+                  className="ghost-sm"
+                  title="Compare spreads & impact"
+                  onClick={() => runVisualCompare(key)}
+                >
+                  <GitCompare />
+                </button>
+                <button
+                  className="ghost-sm"
+                  title="Discard alternative"
+                  onClick={() => runServerAction("discard_alternative", { alternative: key })}
+                >
+                  <Trash2 />
+                </button>
+              </div>
             </div>
           ))}
         </>
       ) : (
         <div className="branch-box">
-          <strong>Alternative: {draft.alternatives?.[branch]?.label}</strong>
-          <div className="row">
+          <strong>
+            Alternative: {altInfo?.label} (base r{altInfo?.base})
+          </strong>
+          {needsRebase && (
+            <div className="warn-line">
+              <AlertTriangle /> Active edition advanced to r{committed.revision}. Rebase before applying.
+            </div>
+          )}
+          <div className="row wrap-chips">
             <button className="outline" onClick={() => switchAlt("")}>
               Return to active
             </button>
             <button
               className="outline"
-              onClick={async () => {
-                try {
-                  setImpact(await send("layout_impact", { expected: committed.revision, alternative: branch }));
-                } catch (err: any) {
-                  setToast(err.message || String(err));
-                }
-              }}
+              disabled={busy}
+              onClick={() => runVisualCompare(branch)}
             >
-              Impact
+              <GitCompare /> Compare spreads
+            </button>
+            <button
+              className={needsRebase ? "primary" : "outline"}
+              disabled={busy}
+              onClick={() => runServerAction("rebase_alternative", { alternative: branch })}
+            >
+              <RefreshCw /> Rebase
             </button>
             <button
               className="primary"
+              disabled={busy}
               onClick={() => runServerAction("accept_alternative", { alternative: branch })}
             >
               <Check /> Apply
             </button>
           </div>
-          {impact && (
-            <div className="impact-box">
-              <small>{impact.changes?.length || 0} works affected</small>
-              <p>
-                Pages: {impact.before?.join("/")} → {impact.after?.join("/")}
-              </p>
+        </div>
+      )}
+
+      {impact && (
+        <div className="impact-box">
+          <div className="row">
+            <strong>{impact.changes?.length || 0} works affected</strong>
+            <small>
+              Pages: {impact.before?.join("/")} → {impact.after?.join("/")}
+            </small>
+          </div>
+          {(impact.changes || []).map((c: any) => (
+            <button
+              key={c.id}
+              className="impact-row"
+              onClick={() => openDoc(c.id)}
+            >
+              <strong>{book.docs?.[c.id]?.title || c.id}</strong>
+              <small>{(c.reasons || []).join(" · ")}</small>
+            </button>
+          ))}
+        </div>
+      )}
+
+      {visualCompare && (
+        <div className={compareExpanded ? "ab-grid" : "panel-stack"}>
+          {visualCompare.before && (
+            <div className="compare-pane">
+              <small>Active edition (before)</small>
+              <MediaImg src={visualCompare.before} />
+            </div>
+          )}
+          {visualCompare.after && (
+            <div className="compare-pane">
+              <small>
+                Alternative (after · delta {visualCompare.delta! >= 0 ? "+" : ""}
+                {visualCompare.delta} pp)
+              </small>
+              <MediaImg src={visualCompare.after} />
             </div>
           )}
         </div>
       )}
 
-      <small className="section-head">Saved checkpoints</small>
-      <div className="row">
-        <button
-          className="outline"
-          disabled={!draft.undo?.length}
-          onClick={() => runServerAction("undo_layout")}
-        >
-          <RotateCcw /> Undo commit
-        </button>
-        <button
-          className="outline"
-          disabled={!draft.redo?.length}
-          onClick={() => runServerAction("redo_layout")}
-        >
-          Redo commit
-        </button>
-      </div>
-      <div className="history-list">
-        {(draft.history || []).slice(0, 20).map((entry: any) => (
-          <div key={entry.revision} className="row history-row">
-            <span>
-              <strong>r{entry.revision}</strong> · {entry.label}
-            </span>
-            {entry.id === docId && (
-              <button
-                className="ghost-sm"
-                onClick={() =>
-                  runServerAction("restore_document", { id: docId, revision: entry.revision })
-                }
-              >
-                Restore work
-              </button>
-            )}
+      {!compareExpanded && (
+        <>
+          <small className="section-head">Saved checkpoints</small>
+          <div className="row">
+            <button
+              className="outline"
+              disabled={!draft.undo?.length || busy}
+              onClick={() => runServerAction("undo_layout")}
+            >
+              <RotateCcw /> Undo commit
+            </button>
+            <button
+              className="outline"
+              disabled={!draft.redo?.length || busy}
+              onClick={() => runServerAction("redo_layout")}
+            >
+              Redo commit
+            </button>
           </div>
-        ))}
-      </div>
+          <div className="history-list">
+            {(draft.history || []).slice(0, 20).map((entry: any) => (
+              <div key={entry.revision} className="row history-row">
+                <span>
+                  <strong>r{entry.revision}</strong> · {entry.label}
+                </span>
+                {entry.id === docId && (
+                  <button
+                    className="ghost-sm"
+                    onClick={() =>
+                      runServerAction("restore_document", { id: docId, revision: entry.revision })
+                    }
+                  >
+                    Restore work
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        </>
+      )}
     </div>
   );
 }

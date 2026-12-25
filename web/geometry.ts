@@ -31,49 +31,91 @@ export function surface(ctx: any, a: any) {
   }
   ctx.globalAlpha *= a.opacity ?? 1;
 }
-// Corrections operate on unpremultiplied sRGB after decode and framing.
+
+export function needsPixelGrade(g: any): boolean {
+  return !!(
+    g &&
+    (g.exposure ||
+      g.temperature ||
+      g.tint ||
+      g.shadows ||
+      g.highlights ||
+      g.curve ||
+      g.sharpen ||
+      g.local?.length)
+  );
+}
+
+// Ordered grading pipeline matching s6:
+// exposure / white balance / tone / local dodge-burn (isotropic) / curve -> brightness / contrast / saturate / hue -> sharpen.
 export function correct(ctx: any, g: any, w: number, h: number) {
-  if (!(
-    g.exposure ||
-    g.temperature ||
-    g.tint ||
-    g.shadows ||
-    g.highlights ||
-    g.curve ||
-    g.sharpen ||
-    g.local?.length
-  ))
-    return;
+  if (!needsPixelGrade(g)) return;
   const img = ctx.getImageData(0, 0, w, h),
     d = img.data,
     gain = 2 ** (g.exposure || 0);
-  const rgb = [
+  const wb = [
     (g.temperature || 0) * 40,
     (g.tint || 0) * 40,
     -(g.temperature || 0) * 40,
   ];
+  const brightness = g.brightness ?? 1;
+  const contrast = g.contrast ?? 1;
+  const saturate = g.saturate ?? 1;
+  const hueRad = ((g.hue || 0) * Math.PI) / 180;
+  const cosH = Math.cos(hueRad),
+    sinH = Math.sin(hueRad);
+  const aspect = w / Math.max(1, h);
+
   for (let i = 0; i < d.length; i += 4) {
+    const px = (i / 4) % w;
+    const py = Math.floor(i / 4 / w);
     const l = (0.213 * d[i] + 0.715 * d[i + 1] + 0.072 * d[i + 2]) / 255;
     let delta =
       64 * ((g.shadows || 0) * (1 - l) ** 2 + (g.highlights || 0) * l * l);
     for (const b of g.local || []) {
-      const r = Math.hypot(
-        ((i / 4) % w) / w - b.x,
-        Math.floor(i / 4 / w) / h - b.y,
-      );
+      const r = Math.hypot((px / w - b.x) * aspect, py / h - b.y);
       delta += (b.amount || 0) * 100 * Math.max(0, 1 - r / (b.radius || 0.1));
     }
+    const curve = g.curve || [0, 1];
+    let r = 0,
+      gr = 0,
+      bl = 0;
     for (let k = 0; k < 3; k++) {
-      const n = Math.min(
-        1,
-        Math.max(0, (d[i + k] * gain + rgb[k] + delta) / 255),
-      );
-      const curve = g.curve || [0, 1],
-        u = n * (curve.length - 1),
+      let n = Math.min(1, Math.max(0, (d[i + k] * gain + wb[k] + delta) / 255));
+      const u = n * (curve.length - 1),
         j = Math.floor(u);
-      d[i + k] =
-        255 * (curve[j] + (u - j) * ((curve[j + 1] ?? curve[j]) - curve[j]));
+      n = curve[j] + (u - j) * ((curve[j + 1] ?? curve[j]) - curve[j]);
+      n = ((n * brightness - 0.5) * contrast + 0.5);
+      if (k === 0) r = n;
+      else if (k === 1) gr = n;
+      else bl = n;
     }
+    if (saturate !== 1) {
+      const lum = 0.2126 * r + 0.7152 * gr + 0.0722 * bl;
+      r = lum + (r - lum) * saturate;
+      gr = lum + (gr - lum) * saturate;
+      bl = lum + (bl - lum) * saturate;
+    }
+    if (hueRad !== 0) {
+      const nr =
+        r * (0.213 + cosH * 0.787 - sinH * 0.213) +
+        gr * (0.715 - cosH * 0.715 - sinH * 0.715) +
+        bl * (0.072 - cosH * 0.072 + sinH * 0.928);
+      const ng =
+        r * (0.213 - cosH * 0.213 + sinH * 0.143) +
+        gr * (0.715 + cosH * 0.285 + sinH * 0.14) +
+        bl * (0.072 - cosH * 0.072 - sinH * 0.283);
+      const nb =
+        r * (0.213 - cosH * 0.213 - sinH * 0.787) +
+        gr * (0.715 - cosH * 0.715 + sinH * 0.715) +
+        bl * (0.072 + cosH * 0.928 + sinH * 0.072);
+      r = nr;
+      gr = ng;
+      bl = nb;
+    }
+    d[i] = Math.min(255, Math.max(0, Math.round(r * 255)));
+    d[i + 1] = Math.min(255, Math.max(0, Math.round(gr * 255)));
+    d[i + 2] = Math.min(255, Math.max(0, Math.round(bl * 255)));
   }
   if (g.sharpen) {
     const src = d.slice(),
@@ -82,11 +124,17 @@ export function correct(ctx: any, g: any, w: number, h: number) {
       for (let x = 1; x < w - 1; x++)
         for (let k = 0; k < 3; k++) {
           const i = y * stride + x * 4 + k;
-          d[i] +=
-            g.sharpen *
-            (src[i] -
-              (src[i - 4] + src[i + 4] + src[i - stride] + src[i + stride]) /
-                4);
+          d[i] = Math.min(
+            255,
+            Math.max(
+              0,
+              src[i] +
+                g.sharpen *
+                  (src[i] -
+                    (src[i - 4] + src[i + 4] + src[i - stride] + src[i + stride]) /
+                      4),
+            ),
+          );
         }
   }
   ctx.putImageData(img, 0, 0);

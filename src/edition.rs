@@ -266,6 +266,7 @@ pub fn reconcile(old: &V, new: &V, s: &mut V) -> V {
     let mut invalidated = vec![];
     let mut migrated = vec![];
     let mut issues = vec![];
+    let mut split_issues = vec![];
     let mut report = |k: &str, reason: String| {
         issues.push(json!({"key": id(), "id": k, "reason": reason, "stamp": new["sha"]}));
     };
@@ -353,6 +354,8 @@ pub fn reconcile(old: &V, new: &V, s: &mut V) -> V {
             };
             thread["currentTarget"] = target;
         }
+        let mut split_merge_from: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
         for mapping in &maps {
             let (Some(from), Some(to)) = (mapping["from"].as_str(), mapping["to"].as_str()) else {
                 continue;
@@ -375,6 +378,10 @@ pub fn reconcile(old: &V, new: &V, s: &mut V) -> V {
                 .iter()
                 .any(|p| p["id"] == to && p["body"] == original["body"]);
             if !one || !same {
+                split_merge_from
+                    .entry(from.to_string())
+                    .or_default()
+                    .push(to.to_string());
                 continue;
             }
             let local = &mut s["design"][k];
@@ -433,6 +440,20 @@ pub fn reconcile(old: &V, new: &V, s: &mut V) -> V {
                     {
                         report(k, format!("Review character adjustments on {pid}"));
                     }
+                } else if field == "parts"
+                    && let Some(cands) = split_merge_from.get(pid)
+                {
+                    let msg = format!("Passage {pid} split/merged or edited — confirm target");
+                    split_issues.push(json!({
+                        "key": id(),
+                        "id": k,
+                        "kind": "split_or_merge",
+                        "from": pid,
+                        "candidates": cands,
+                        "reason": msg,
+                        "message": msg,
+                        "stamp": new["sha"]
+                    }));
                 } else {
                     report(k, format!("Removed {field} binding {pid}"));
                 }
@@ -496,6 +517,7 @@ pub fn reconcile(old: &V, new: &V, s: &mut V) -> V {
             design["insertAfter"] = V::Null;
         }
     }
+    issues.extend(split_issues);
     if !s["reconciliation"].is_array() {
         s["reconciliation"] = json!([]);
     }

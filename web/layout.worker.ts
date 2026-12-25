@@ -1,7 +1,10 @@
-import { init } from "./engine";
+import { compose as composeDoc, init } from "./engine";
 import { volumeComposer, owns, isolate } from "./volume";
+import { runLocalPreflight } from "./preflight";
+
 let book: any,
   compose = volumeComposer();
+
 self.onmessage = ({ data }) => {
   try {
     if (data.fonts) {
@@ -14,14 +17,48 @@ self.onmessage = ({ data }) => {
     const local = pages
       .filter((p) => owns(p, data.id))
       .map((p) => isolate(p, data.id));
-    const totals = new Map();
+
+    let sandboxPages: any[] = [];
+    let sandboxFit: { sandboxCount: number; actualCount: number; fits: boolean } | null = null;
+    if (data.sandbox && data.id && book?.docs?.[data.id]) {
+      const unconstrainedState = {
+        ...data.s,
+        design: {
+          ...data.s.design,
+          [data.id]: {
+            ...(data.s.design?.[data.id] || {}),
+            start: "any",
+            geometryLock: undefined,
+          },
+        },
+      };
+      sandboxPages = composeDoc(
+        {
+          ...book.docs[data.id],
+          printVolume: data.vol,
+          firstFolio: 1,
+        },
+        unconstrainedState,
+      ).map((p, i) => ({ ...p, folio: i + 1, owners: { [data.id]: i } }));
+      const extent = data.s.design?.[data.id]?.extent;
+      sandboxFit = {
+        sandboxCount: sandboxPages.length,
+        actualCount: local.length,
+        fits: extent ? sandboxPages.length <= extent : sandboxPages.length <= Math.max(1, local.length),
+      };
+    }
+
+    const totals = new Map<string, any>();
     for (const p of pages)
       for (const id of Object.keys(p.owners || {})) {
         const stats = totals.get(id) || {
           images: new Set(),
           notes: new Set(),
           issues: 0,
+          firstFolio: p.folio,
+          pages: 0,
         };
+        stats.pages += 1;
         for (const o of p.ops)
           if (o.owner === id) {
             if (o.asset && o.slot !== "background" && !o.layer)
@@ -31,19 +68,42 @@ self.onmessage = ({ data }) => {
         stats.issues += p.issues.length;
         totals.set(id, stats);
       }
+
+    const volDocs = (data.s.orders?.[data.vol] || [])
+      .map((id: string) => book.docs?.[id])
+      .filter(Boolean);
+    const diagnostics = runLocalPreflight(
+      book,
+      data.s,
+      pages,
+      volDocs,
+      data.dimensions,
+    );
+
+    const offset = Math.max(0, Number(data.offset || 0));
+    const limit = Math.max(1, Math.min(200, Number(data.limit || 48)));
+
     self.postMessage({
       inventory: Object.fromEntries(
         [...totals].map(([id, v]) => [
           id,
-          { images: v.images.size, notes: v.notes.size, issues: v.issues },
+          {
+            images: v.images.size,
+            notes: v.notes.size,
+            issues: v.issues,
+            firstFolio: v.firstFolio,
+            pages: v.pages,
+          },
         ]),
       ),
       key: data.key,
-      pages: local,
+      pages: data.sandbox ? sandboxPages : local,
+      sandboxFit,
       physical: data.context ? pages : [],
       toc,
       total: pages.length,
-      tiles: data.tiles ? pages.slice(data.offset, data.offset + 24) : [],
+      diagnostics,
+      tiles: data.tiles ? pages.slice(offset, offset + limit) : [],
     });
   } catch (e) {
     self.postMessage({ key: data.key, error: String(e) });

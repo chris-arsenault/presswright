@@ -32,23 +32,67 @@ pub struct AppState {
 pub type Shared = Arc<AppState>;
 
 #[derive(Clone)]
-struct Actor(Option<String>);
+struct Actor {
+    account: Option<String>,
+    bearer: Option<String>,
+}
 
-fn ahara_account(req: &Request) -> Option<String> {
-    let jwt = req.headers().get(header::AUTHORIZATION)?.to_str().ok()?;
+fn ahara_actor(req: &Request) -> Option<(String, String)> {
+    let raw = req.headers().get(header::AUTHORIZATION)?.to_str().ok()?;
+    let bearer = raw
+        .strip_prefix("Bearer ")
+        .or_else(|| raw.strip_prefix("bearer "))
+        .unwrap_or(raw)
+        .trim();
+    if bearer.is_empty() {
+        return None;
+    }
     let claims: V =
-        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(jwt.split('.').nth(1)?).ok()?).ok()?;
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(bearer.split('.').nth(1)?).ok()?).ok()?;
     let sub = claims["sub"].as_str()?.trim();
     if sub.is_empty() {
         return None;
     }
-    Some(
-        claims["username"]
-            .as_str()
-            .filter(|x| !x.trim().is_empty())
-            .unwrap_or(sub)
-            .to_owned(),
-    )
+    let account = claims["username"]
+        .as_str()
+        .filter(|x| !x.trim().is_empty())
+        .unwrap_or(sub)
+        .to_owned();
+    Some((account, bearer.to_owned()))
+}
+
+fn check_scope(a: &V) -> Result<(), String> {
+    if let Some(ids) = a["ids"].as_array()
+        && (a["settings"].is_object()
+            || a["templates"].is_object()
+            || a["orders"].is_array()
+            || a["volumes"].is_array()
+            || a["changes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|change| !ids.contains(&change["id"])))
+    {
+        return Err("Change extends outside declared occurrence scope".into());
+    }
+    Ok(())
+}
+
+fn restore_patch(current: &V, target: &V) -> V {
+    let mut out = serde_json::Map::new();
+    if let Some(cur) = current.as_object() {
+        for k in cur.keys() {
+            if !target.as_object().is_some_and(|t| t.contains_key(k)) {
+                out.insert(k.clone(), V::Null);
+            }
+        }
+    }
+    if let Some(tgt) = target.as_object() {
+        for (k, v) in tgt {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    V::Object(out)
 }
 
 fn args_digest(op: &str, a: &V) -> String {
@@ -60,7 +104,8 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
     if !a.is_object() {
         return Err("Expected an argument object".into());
     }
-    if let Some(account) = actor.0 {
+    let bearer = actor.bearer.clone();
+    if let Some(account) = actor.account {
         a["author"] = json!(account);
     }
     let op = match op {
@@ -95,7 +140,7 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
         let mut package = a["package"].clone();
         if package.is_null() {
             let edition = key(&a, "edition")?;
-            package = yarnomancy::pull(edition).await?;
+            package = yarnomancy::pull(edition, bearer.as_deref()).await?;
             package["edition"] = json!(edition);
         }
         return store::create(&app.pool, package).await;
@@ -175,6 +220,7 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
             "read_layout"
                 | "inspect_typography"
                 | "inspect_bindings"
+                | "inspect_asset"
                 | "read_document"
                 | "list_documents"
                 | "render_spread"
@@ -258,6 +304,7 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
             "revision": s["revision"],
             "settings": s["settings"],
             "proposals": s["proposals"],
+            "pendingSource": s["pendingSource"],
             "open": r.get::<i64, _>(4),
             "ready": r.get::<i64, _>(5)
         }));
@@ -290,6 +337,7 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
             "read_layout"
                 | "inspect_typography"
                 | "inspect_bindings"
+                | "inspect_asset"
                 | "read_document"
                 | "list_documents"
                 | "render_spread"
@@ -323,7 +371,7 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
                 return Err("Unknown source artwork".into());
             }
             let _ = key(&source, "edition")?;
-            let (mime, raw) = yarnomancy::fetch_asset(asset).await?;
+            let (mime, raw) = yarnomancy::fetch_asset(asset, bearer.as_deref()).await?;
             if !matches!(mime.as_str(), "image/jpeg" | "image/png" | "image/webp") {
                 return Err("Unsupported image".into());
             }
@@ -400,11 +448,12 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
                 })
                 .collect();
             let kind = docs[k]["kind"].as_str().unwrap_or("prose");
+            let tpl_key = s["design"][k]["template"].as_str().unwrap_or(kind);
             return Ok(json!({
                 "revision": rev,
                 "stamp": source["sha"],
                 "design": s["design"][k],
-                "template": s["templates"][kind],
+                "template": s["templates"][tpl_key],
                 "before": pos.checked_sub(1).and_then(|i| list.get(i)),
                 "after": list.get(pos + 1),
                 "threads": threads,
@@ -455,6 +504,7 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
         "rank_templates"
         | "inspect_typography"
         | "inspect_bindings"
+        | "inspect_asset"
         | "read_layout"
         | "render_spread"
         | "render_contact_sheet"
@@ -518,11 +568,9 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
             original_proof.as_deref(),
             a["author"].as_str().unwrap_or("Reviewer"),
             key(&a, "body")?,
+            (!token.is_empty()).then_some((token.as_str(), op, digest.as_str())),
         )
         .await?;
-        if !token.is_empty() {
-            store::save_receipt(&app.pool, uid, &token, op, &digest, &receipt).await?;
-        }
         return Ok(receipt);
     }
     if op == "reply_to_finding" {
@@ -537,11 +585,9 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
             &a["proof"],
             &a["change"],
             rev as i64,
+            (!token.is_empty()).then_some((token.as_str(), op, digest.as_str())),
         )
         .await?;
-        if !token.is_empty() {
-            store::save_receipt(&app.pool, uid, &token, op, &digest, &receipt).await?;
-        }
         return Ok(receipt);
     }
 
@@ -558,20 +604,30 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
             receipt["release"] = json!(rid);
         }
         "propose_source" => {
-            if !matches!(key(&a, "action")?, "note" | "artwork" | "sequence") {
-                return Err("Unsupported proposal".into());
+            let act = key(&a, "action")?;
+            if act == "withdraw" {
+                let pid = key(&a, "proposal")?;
+                s["pendingSource"]
+                    .as_object_mut()
+                    .and_then(|m| m.remove(pid))
+                    .ok_or("Unknown proposal")?;
+                receipt["withdrawn"] = json!(pid);
+            } else {
+                if !matches!(act, "note" | "artwork" | "sequence") {
+                    return Err("Unsupported proposal".into());
+                }
+                let pid = id();
+                s["pendingSource"][&pid] = json!({
+                    "id": k,
+                    "action": a["action"],
+                    "body": key(&a, "body")?,
+                    "target": a["target"],
+                    "source": source["sha"],
+                    "status": "pending",
+                    "author": a["author"]
+                });
+                receipt["proposal"] = json!(pid);
             }
-            let pid = id();
-            s["pendingSource"][&pid] = json!({
-                "id": k,
-                "action": a["action"],
-                "body": key(&a, "body")?,
-                "target": a["target"],
-                "source": source["sha"],
-                "status": "pending",
-                "author": a["author"]
-            });
-            receipt["proposal"] = json!(pid);
         }
         "edit_container" => {
             fn edit(v: &mut V, name: &str, patch: &V) -> bool {
@@ -670,6 +726,7 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
             return worker::invoke_sync(&app, uid, op, input, None, Some(draft)).await;
         }
         "compare_composition" => {
+            check_scope(&a)?;
             let mut draft = s.clone();
             edition::apply(&mut draft, docs, &a)?;
             let mut before = a.clone();
@@ -678,15 +735,31 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
             let mut after = a.clone();
             after["preview"] = json!(true);
             after["revision"] = json!(rev);
-            let mut old =
-                worker::invoke_sync(&app, uid, "render_spread", before, None, None).await?;
-            let mut new =
-                worker::invoke_sync(&app, uid, "render_spread", after, None, Some(draft)).await?;
+            let (mut old, mut new) = tokio::try_join!(
+                worker::invoke_sync(&app, uid, "render_spread", before, None, None),
+                worker::invoke_sync(&app, uid, "render_spread", after, None, Some(draft))
+            )?;
             let png = old.as_object_mut().and_then(|o| o.remove("png"));
             let png2 = new.as_object_mut().and_then(|o| o.remove("png"));
-            let delta = new["total"].as_i64().unwrap_or(0) - old["total"].as_i64().unwrap_or(0);
+            let moved_volume = old["volume"] != new["volume"];
+            let delta = if moved_volume {
+                0
+            } else {
+                new["total"].as_i64().unwrap_or(0) - old["total"].as_i64().unwrap_or(0)
+            };
+            let mut changed_regions = vec![];
+            if old["bindings"] != new["bindings"] {
+                for page in new["bindings"].as_array().into_iter().flatten() {
+                    changed_regions.push(json!({
+                        "folio": page["folio"],
+                        "count": page["objects"].as_array().map_or(0, Vec::len)
+                    }));
+                }
+            }
             return Ok(json!({
                 "delta": delta,
+                "movedVolume": moved_volume,
+                "changedRegions": changed_regions,
                 "before": old,
                 "after": new,
                 "png": png,
@@ -694,19 +767,7 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
             }));
         }
         "apply_change_set" | "preview_change_set" => {
-            if let Some(ids) = a["ids"].as_array()
-                && (a["settings"].is_object()
-                    || a["templates"].is_object()
-                    || a["orders"].is_array()
-                    || a["volumes"].is_array()
-                    || a["changes"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .any(|change| !ids.contains(&change["id"])))
-            {
-                return Err("Change extends outside declared occurrence scope".into());
-            }
+            check_scope(&a)?;
             edition::apply(&mut s, docs, &a)?;
             if op == "preview_change_set" {
                 let mut args = a.clone();
@@ -719,11 +780,46 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
             }
         }
         "resolve_binding" => {
-            let item = s["reconciliation"]
+            let item_clone = s["reconciliation"]
                 .as_array_mut()
                 .and_then(|items| items.iter_mut().find(|x| x["key"] == a["binding"]))
+                .map(|item| {
+                    item["resolved"] = json!(true);
+                    item.clone()
+                })
                 .ok_or("Unknown binding")?;
-            item["resolved"] = json!(true);
+            // Optional split/merge confirmation: migrate part & anchor overrides to chosen target passage.
+            if let Some(target_part) = a["part"].as_str()
+                && let Some(doc_id) = item_clone["id"].as_str()
+                && let Some(from_part) = item_clone["from"].as_str()
+            {
+                let valid = docs[doc_id]["parts"]
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().any(|p| p["id"] == target_part));
+                if !valid {
+                    return Err("Unknown target passage for migration".into());
+                }
+                let local = &mut s["design"][doc_id];
+                if let Some(old_ov) = local["parts"]
+                    .as_object_mut()
+                    .and_then(|m| m.remove(from_part))
+                {
+                    local["parts"][target_part] = old_ov;
+                }
+                for kind in ["notes", "placements"] {
+                    for entry in local[kind]
+                        .as_object_mut()
+                        .into_iter()
+                        .flatten()
+                        .map(|(_, v)| v)
+                    {
+                        if entry["anchorPart"] == from_part {
+                            entry["anchorPart"] = json!(target_part);
+                        }
+                    }
+                }
+                receipt["migrated"] = json!({"id": doc_id, "from": from_part, "to": target_part});
+            }
         }
         "refresh_package" => {
             let b = normalize_package(a["package"].clone())?;
@@ -786,7 +882,27 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
                 return Err("Unlock before restoring".into());
             }
             let (_, old) = store::read(&app.pool, uid, Some(r)).await?;
-            s["design"][doc_key] = old["design"][doc_key].clone();
+            let mut baseline = json!({});
+            alternatives::copy_layout(&mut baseline, &s);
+            let patch = restore_patch(&s["design"][doc_key], &old["design"][doc_key]);
+            edition::apply(
+                &mut s,
+                docs,
+                &json!({"changes": [{"id": doc_key, "patch": patch}]}),
+            )?;
+            if let Ok(impact) = worker::invoke_sync(
+                &app,
+                uid,
+                "layout_impact",
+                json!({"baseline": baseline}),
+                None,
+                Some(s.clone()),
+            )
+            .await
+            {
+                receipt["impact"] = impact;
+            }
+            receipt["restoredFrom"] = json!(r);
         }
         "discard_copyfit" => {
             s["proposals"]
@@ -809,10 +925,14 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
         }
         "sync_manuscript" => {
             let act = key(&a, "action")?;
-            let edition_id = key(&source, "edition")?;
             if act == "push" && a["preview"] == true {
                 return Err("Use stage_copyfit to preview edits".into());
             }
+            let target_edition = if act == "rebind" {
+                key(&a, "edition")?.to_string()
+            } else {
+                key(&source, "edition")?.to_string()
+            };
             let mut b = if act == "push" {
                 let p = key(&a, "proposal")?;
                 if s["proposals"][p]["source"] != source["sha"] {
@@ -823,10 +943,11 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
                     map.remove(p);
                 }
                 let pulled = yarnomancy::push(
-                    edition_id,
+                    &target_edition,
                     key(&source, "sha")?,
                     &proposal,
                     a["author"].as_str().unwrap_or("editor"),
+                    bearer.as_deref(),
                 )
                 .await?;
                 let normalized = normalize_package(pulled)?;
@@ -850,12 +971,12 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
                     "head": normalized["head"]
                 });
                 normalized
-            } else if act == "pull" {
-                normalize_package(yarnomancy::pull(edition_id).await?)?
+            } else if act == "pull" || act == "rebind" {
+                normalize_package(yarnomancy::pull(&target_edition, bearer.as_deref()).await?)?
             } else {
                 return Err("Invalid sync action".into());
             };
-            b["edition"] = source["edition"].clone();
+            b["edition"] = json!(target_edition);
             if b["sha"] == source["sha"] && b != source {
                 return Err("Source changed without a new version".into());
             }
@@ -909,7 +1030,7 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
                 "id": k
             }),
         );
-        history.truncate(40);
+        history.truncate(store::MAX_CHECKPOINTS as usize);
     }
     receipt["publication"] = json!(uid);
     receipt["revision"] = json!(rev + 1);
@@ -920,11 +1041,9 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
         &s,
         rev,
         book.is_some(),
+        (!token.is_empty()).then_some((token.as_str(), op, digest.as_str(), &receipt)),
     )
     .await?;
-    if !token.is_empty() {
-        store::save_receipt(&app.pool, uid, &token, op, &digest, &receipt).await?;
-    }
     Ok(receipt)
 }
 
@@ -976,7 +1095,7 @@ async fn stage(
     {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let owner = actor.0.as_deref().unwrap_or("local");
+    let owner = actor.account.as_deref().unwrap_or("local");
     if let Some(token) = q.token {
         if !valid_uuid(&token) {
             return StatusCode::BAD_REQUEST.into_response();
@@ -1007,7 +1126,7 @@ async fn stage(
 }
 
 async fn manifest(State(app): State<Shared>, Extension(actor): Extension<Actor>) -> Response {
-    let owner = actor.0.as_deref().unwrap_or("local");
+    let owner = actor.account.as_deref().unwrap_or("local");
     let token = id();
     let s3_key = format!("staging/{owner}/{token}");
     match objects::presign_put(&app, &s3_key, "application/json", None).await {
@@ -1023,7 +1142,7 @@ async fn manifest(State(app): State<Shared>, Extension(actor): Extension<Actor>)
 async fn maybe_offload(app: &AppState, actor: &Actor, value: V, mcp: bool) -> Response {
     let bytes = serde_json::to_vec(&value).unwrap_or_default();
     if app.origin.is_some() && app.s3.is_some() && bytes.len() >= 700 * 1024 {
-        let owner = actor.0.as_deref().unwrap_or("local");
+        let owner = actor.account.as_deref().unwrap_or("local");
         let s3_key = format!("staging/{owner}/{}", id());
         if objects::put_temp(app, &s3_key, "application/json", bytes)
             .await
@@ -1079,7 +1198,7 @@ async fn api(
             )
                 .into_response();
         }
-        let owner = actor.0.as_deref().unwrap_or("local");
+        let owner = actor.account.as_deref().unwrap_or("local");
         let s3_key = format!("staging/{owner}/{token}");
         let raw = match objects::get_temp(&app, &s3_key, "application/json", 48_000_000).await {
             Ok(data) => {
@@ -1136,8 +1255,18 @@ async fn mcp_handler(
                 Ok(mut v) => {
                     let images =
                         ["png", "png2"].map(|key| v.as_object_mut().and_then(|o| o.remove(key)));
+                    let extra_images = v.as_object_mut().and_then(|o| o.remove("images"));
                     let mut content = vec![json!({"type": "text", "text": v.to_string()})];
                     for data in images.into_iter().flatten() {
+                        content
+                            .push(json!({"type": "image", "mimeType": "image/png", "data": data}));
+                    }
+                    for data in extra_images
+                        .as_ref()
+                        .and_then(|x| x.as_array())
+                        .into_iter()
+                        .flatten()
+                    {
                         content
                             .push(json!({"type": "image", "mimeType": "image/png", "data": data}));
                     }
@@ -1169,8 +1298,11 @@ async fn check(State(app): State<Shared>, mut req: Request, next: Next) -> Respo
         return next.run(req).await;
     }
     if let Some(origin) = &app.origin {
-        let mut response = if let Some(account) = ahara_account(&req) {
-            req.extensions_mut().insert(Actor(Some(account)));
+        let mut response = if let Some((account, bearer)) = ahara_actor(&req) {
+            req.extensions_mut().insert(Actor {
+                account: Some(account),
+                bearer: Some(bearer),
+            });
             next.run(req).await
         } else {
             StatusCode::UNAUTHORIZED.into_response()
@@ -1191,7 +1323,22 @@ async fn check(State(app): State<Shared>, mut req: Request, next: Next) -> Respo
     {
         return StatusCode::FORBIDDEN.into_response();
     }
-    req.extensions_mut().insert(Actor(None));
+    let bearer = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .map(|raw| {
+            raw.strip_prefix("Bearer ")
+                .or_else(|| raw.strip_prefix("bearer "))
+                .unwrap_or(raw)
+                .trim()
+                .to_owned()
+        })
+        .filter(|t| !t.is_empty());
+    req.extensions_mut().insert(Actor {
+        account: None,
+        bearer,
+    });
     next.run(req).await
 }
 

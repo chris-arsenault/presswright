@@ -14,6 +14,9 @@ import {
   appendBezierCurve,
   closePath,
   fill,
+  fillAndStroke,
+  setLineWidth,
+  setStrokingColor,
   pushGraphicsState,
   popGraphicsState,
   setFillingColor,
@@ -56,6 +59,7 @@ export function drawRun(
     popGraphicsState(),
     pushGraphicsState(),
     setFillingColor(color),
+    ...(op.outline ? [setStrokingColor(color), setLineWidth(op.outline)] : []),
   ];
   outline(op, (cmd, values) => {
     const [x, y, x2, y2, x3, y3] = values.map((n, i) =>
@@ -67,5 +71,5 @@ export function drawRun(
       ops.push(appendBezierCurve(x, y, x2, y2, x3, y3));
     if (cmd === "closePath") ops.push(closePath());
   });
-  page.pushOperators(...ops, fill(), popGraphicsState());
+  page.pushOperators(...ops, op.outline ? fillAndStroke() : fill(), popGraphicsState());
 }

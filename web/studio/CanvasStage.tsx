@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
+  AlertTriangle,
   AlignCenter,
   AlignJustify,
   AlignLeft,
@@ -135,9 +136,12 @@ export function SpreadLeaf({
     setCropMode,
     setPinDraft,
     setRail,
+    setPageIdx,
+    setLayerPath,
     patchDoc,
     snapshotUndo,
     syncFromServer,
+    recordAssetDimensions,
     setToast,
   } = useStudio();
 
@@ -145,15 +149,35 @@ export function SpreadLeaf({
   const dragRef = useRef<DragState | null>(null);
   const downPt = useRef<[number, number]>([0, 0]);
   const [livePin, setLivePin] = useState<number[] | null>(null);
+  const [noteDropZone, setNoteDropZone] = useState<string>("");
   const [commentBody, setCommentBody] = useState("");
   const [copyfitOpen, setCopyfitOpen] = useState(false);
   const [copyfitText, setCopyfitText] = useState("");
+
+  const ownerDoc = book?.docs?.[page.focus || page.id || docId];
+  const effective = ownerDoc ? style(ownerDoc, draft) : { margin: 49, gutter: 0, grid: 0, columns: 1, channel: 14, bleed: 9 };
 
   useEffect(() => {
     let active = true;
     const buf = document.createElement("canvas");
     const ctrl = new AbortController();
-    paint(buf, page, (k: string) => loadBitmap(k, ctrl.signal), scale).then(() => {
+    const bleedOpts =
+      proofMode === "Bleed"
+        ? { bleed: Number(effective.bleed ?? 9), cropMarks: !!draft?.settings?.cropMarks }
+        : undefined;
+    paint(
+      buf,
+      page,
+      async (k: string) => {
+        const bmp = await loadBitmap(k, ctrl.signal);
+        if (bmp && bmp.width && bmp.height) {
+          recordAssetDimensions(k, bmp.width, bmp.height);
+        }
+        return bmp;
+      },
+      scale,
+      bleedOpts,
+    ).then(() => {
       if (active && canvasRef.current) {
         const el = canvasRef.current;
         el.width = buf.width;
@@ -165,11 +189,9 @@ export function SpreadLeaf({
       ctrl.abort();
       active = false;
     };
-  }, [page, scale]);
+  }, [page, scale, proofMode, effective.bleed, draft?.settings?.cropMarks, recordAssetDimensions]);
 
-  const ownerDoc = book?.docs?.[page.focus || page.id || docId];
-  const effective = ownerDoc ? style(ownerDoc, draft) : { margin: 49, gutter: 0, grid: 0, columns: 1, channel: 14, bleed: 9 };
-  const loss = draft?.settings?.binding || 12;
+  const loss = draft?.settings?.bindingLoss ?? draft?.settings?.binding ?? 24;
   const reading = proofMode === "Reading";
 
   function normPt(e: React.PointerEvent): [number, number] {
@@ -312,9 +334,18 @@ export function SpreadLeaf({
           by + d.box.h * 0.5 >= o.y &&
           by + d.box.h * 0.5 <= o.y + o.h,
       );
+      const verso = (page.folio || 1) % 2 === 0;
+      const nearOuterMargin = verso
+        ? bx < effective.margin + 32
+        : bx + d.box.w > page.w - effective.margin - 32;
       if (overImage && !e.shiftKey) {
+        setNoteDropZone("overlay");
         patchDoc(owner, { notes: { [d.box.note]: { mode: "overlay" } } }, "Place note as overlay", false);
+      } else if (nearOuterMargin && !e.shiftKey) {
+        setNoteDropZone("margin");
+        patchDoc(owner, { notes: { [d.box.note]: { mode: "margin" } } }, "Place note in margin", false);
       } else {
+        setNoteDropZone("free");
         patchDoc(
           owner,
           {
@@ -387,6 +418,7 @@ export function SpreadLeaf({
 
   function handlePointerUp(e: React.PointerEvent) {
     if (reading) return;
+    setNoteDropZone("");
     const pt = normPt(e);
     const d = dragRef.current;
     dragRef.current = null;
@@ -423,7 +455,15 @@ export function SpreadLeaf({
 
     if (!hitOp) {
       setTarget(null);
+      setLayerPath([]);
       setCropMode(false);
+      return;
+    }
+
+    if (typeof hitOp.destination === "number" && hitOp.destination > 0 && !hitOp.owner) {
+      useStudio.setState({ context: true });
+      setPageIdx(Math.max(0, hitOp.destination - 1));
+      setToast(`Jumped to page ${hitOp.destination}`);
       return;
     }
 
@@ -442,7 +482,14 @@ export function SpreadLeaf({
       ...locateText(book, page, hitOp, x, pt[0] * page.w, pt[1] * page.h),
     };
     setTarget(nextTarget);
-    if (hitOp.asset) setRail("Art");
+    if (hitOp.layer) {
+      setLayerPath([hitOp.layer]);
+      setRail("Design");
+    } else if (hitOp.asset) {
+      setRail("Art");
+    } else if (hitOp.note || hitOp.part) {
+      setRail("Design");
+    }
   }
 
   function handleDoubleClick(e: React.MouseEvent) {
@@ -517,12 +564,18 @@ export function SpreadLeaf({
   async function submitInlineComment() {
     if (!pinDraft || !commentBody.trim()) return;
     try {
+      const { branch } = useStudio.getState();
       await send("comment_on_layout", {
         id: pinDraft.owner,
         body: commentBody.trim(),
-        target: { page: pinDraft.page, region: pinDraft.region },
+        target: {
+          page: pinDraft.page,
+          region: pinDraft.region,
+          ...(pinDraft.part ? { part: pinDraft.part } : {}),
+          ...(pinDraft.quote ? { quote: pinDraft.quote } : {}),
+        },
       });
-      const fresh = await send("state");
+      const fresh = await send("state", branch ? { alternative: branch } : {});
       syncFromServer(fresh);
       setCommentBody("");
       setPinDraft(null);
@@ -536,13 +589,14 @@ export function SpreadLeaf({
   async function submitCopyfit() {
     if (!sourcePart || !copyfitText.trim()) return;
     try {
+      const { committed, branch } = useStudio.getState();
       await send("stage_copyfit", {
-        expected: draft.revision,
+        expected: committed.revision,
         id: target.owner,
         part: sourcePart.id,
         body: copyfitText,
       });
-      const fresh = await send("state");
+      const fresh = await send("state", branch ? { alternative: branch } : {});
       syncFromServer(fresh);
       setCopyfitOpen(false);
       setToast("Copy-fit proposal staged");
@@ -756,52 +810,61 @@ export function SpreadLeaf({
       )}
 
       {/* Selected container layer handles (move, resize, rotate) */}
-      {selectedLayerOp && (
-        <div
-          className="obj-box layer-box"
-          style={{
-            left: `${(100 * selectedLayerOp.x) / page.w}%`,
-            top: `${(100 * selectedLayerOp.y) / page.h}%`,
-            width: `${(100 * Math.max(24, selectedLayerOp.w || 80)) / page.w}%`,
-            height: `${(100 * Math.max(20, selectedLayerOp.h || 30)) / page.h}%`,
-          }}
-        >
-          <span
-            className="handle handle-rot"
-            title="Drag to rotate container"
-            onPointerDown={(e) => {
-              e.stopPropagation();
-              (e.currentTarget.parentElement!.parentElement as HTMLElement).setPointerCapture(e.pointerId);
-              snapshotUndo();
-              dragRef.current = {
-                kind: "layerRotate",
-                layerId: selectedLayerOp.layer,
-                owner: selectedLayerOp.owner || docId,
-                cx: selectedLayerOp.x + (selectedLayerOp.w || 60) / 2,
-                cy: selectedLayerOp.y + (selectedLayerOp.h || 30) / 2,
-              };
+      {selectedLayerOp && (() => {
+        const layerAngle =
+          (selectedLayerOp.transforms || []).reduce(
+            (sum: number, tr: any) => sum + (tr.angle || 0),
+            0,
+          );
+        return (
+          <div
+            className="obj-box layer-box"
+            style={{
+              left: `${(100 * selectedLayerOp.x) / page.w}%`,
+              top: `${(100 * selectedLayerOp.y) / page.h}%`,
+              width: `${(100 * Math.max(24, selectedLayerOp.w || 80)) / page.w}%`,
+              height: `${(100 * Math.max(20, selectedLayerOp.h || 30)) / page.h}%`,
+              transform: layerAngle ? `rotate(${layerAngle}deg)` : undefined,
+              transformOrigin: "0 0",
             }}
-          />
-          <span
-            className="handle handle-se"
-            title="Drag to resize container"
-            onPointerDown={(e) => {
-              e.stopPropagation();
-              (e.currentTarget.parentElement!.parentElement as HTMLElement).setPointerCapture(e.pointerId);
-              snapshotUndo();
-              const found = findLayer(draft.design?.[selectedLayerOp.owner || docId]?.layers, selectedLayerOp.layer);
-              dragRef.current = {
-                kind: "layerResize",
-                layerId: selectedLayerOp.layer,
-                owner: selectedLayerOp.owner || docId,
-                startPt: normPt(e),
-                ow: found?.w || selectedLayerOp.w || 120,
-                oh: found?.h || selectedLayerOp.h || 40,
-              };
-            }}
-          />
-        </div>
-      )}
+          >
+            <span
+              className="handle handle-rot"
+              title="Drag to rotate container"
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                (e.currentTarget.parentElement!.parentElement as HTMLElement).setPointerCapture(e.pointerId);
+                snapshotUndo();
+                dragRef.current = {
+                  kind: "layerRotate",
+                  layerId: selectedLayerOp.layer,
+                  owner: selectedLayerOp.owner || docId,
+                  cx: selectedLayerOp.x + (selectedLayerOp.w || 60) / 2,
+                  cy: selectedLayerOp.y + (selectedLayerOp.h || 30) / 2,
+                };
+              }}
+            />
+            <span
+              className="handle handle-se"
+              title="Drag to resize container"
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                (e.currentTarget.parentElement!.parentElement as HTMLElement).setPointerCapture(e.pointerId);
+                snapshotUndo();
+                const found = findLayer(draft.design?.[selectedLayerOp.owner || docId]?.layers, selectedLayerOp.layer);
+                dragRef.current = {
+                  kind: "layerResize",
+                  layerId: selectedLayerOp.layer,
+                  owner: selectedLayerOp.owner || docId,
+                  startPt: normPt(e),
+                  ow: found?.w || selectedLayerOp.w || 120,
+                  oh: found?.h || selectedLayerOp.h || 40,
+                };
+              }}
+            />
+          </div>
+        );
+      })()}
 
       {/* Selected text highlight + floating contextual toolbar */}
       {selectedTextOps.map((o: any, i: number) => (
@@ -902,12 +965,92 @@ export function SpreadLeaf({
                 Math.min(80, (100 * firstTextOp.w) / page.w),
                 Math.min(20, (100 * firstTextOp.size * 2) / page.h),
               ];
-              setPinDraft({ page: target.page, region, owner: target.owner });
+              setPinDraft({
+                page: target.page,
+                region,
+                owner: target.owner,
+                part: target.part,
+                quote: (target.quote || sourcePart.body || "").slice(0, 140),
+              });
             }}
           >
             <MessageSquarePlus />
           </button>
         </div>
+      )}
+
+      {/* Persistent review pins for this page */}
+      {!reading &&
+        (draft.threads || [])
+          .filter((t: any) => {
+            const tg = t.currentTarget || t.target;
+            if (!tg?.region || !Array.isArray(tg.region) || tg.region.length !== 4) return false;
+            const ownerPage = page.owners?.[t.id] ?? (page.id === t.id ? page.index : -1);
+            return ownerPage === (tg.page ?? 0);
+          })
+          .map((t: any) => {
+            const tg = t.currentTarget || t.target;
+            const closed = t.status === "resolved" || t.status === "rejected";
+            return (
+              <button
+                key={t.finding}
+                className={`saved-pin ${closed ? "closed" : "open"}`}
+                title={`${t.status}: ${t.replies?.[0]?.body || "Review pin"}`}
+                style={{
+                  left: `${tg.region[0]}%`,
+                  top: `${tg.region[1]}%`,
+                  width: `${Math.max(2.5, tg.region[2])}%`,
+                  height: `${Math.max(2.5, tg.region[3])}%`,
+                }}
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setRail("Review");
+                }}
+              >
+                <span>{closed ? "✓" : "!"}</span>
+              </button>
+            );
+          })}
+
+      {/* Note drag drop-zone feedback */}
+      {noteDropZone && (
+        <div className="drop-zone-pill">Snap: {noteDropZone}</div>
+      )}
+
+      {/* Overset / layout issue indicator on canvas */}
+      {!reading && (page.issues || []).length > 0 && (
+        <button
+          className="page-issue-badge"
+          title={page.issues.join(" · ")}
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.stopPropagation();
+            setToast(page.issues.join(" · "));
+          }}
+        >
+          <AlertTriangle /> {page.issues.length}
+        </button>
+      )}
+
+      {/* Semantic HTML Reading View for accessibility and native text selection */}
+      {reading && (
+        <article className="reading-layer" aria-label={`Page ${page.folio || 1}`}>
+          {page.ops
+            .filter((o: any) => o.type === "text" && !o.furniture && o.text)
+            .map((o: any, i: number) => (
+              <span
+                key={i}
+                style={{
+                  left: `${(100 * o.x) / page.w}%`,
+                  top: `${(100 * (o.y - o.size)) / page.h}%`,
+                  fontSize: `${Math.max(8, o.size)}px`,
+                }}
+              >
+                {o.text}
+              </span>
+            ))}
+        </article>
       )}
 
       {/* Live drag pin rectangle */}

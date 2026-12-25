@@ -161,12 +161,42 @@ pub async fn freeze(pool: &PgPool, uid: &str, a: &V, s: &V, source: &V) -> Res {
     {
         return Err("Finish open reviews first".into());
     }
+    let asset_rows = sqlx::query(
+        "SELECT asset, variant, bytes, object_key FROM pw_assets WHERE publication = $1 ORDER BY asset, variant",
+    )
+    .bind(uid)
+    .fetch_all(pool)
+    .await
+    .map_err(store::err)?;
+    let mut font_hashes = serde_json::Map::new();
+    let mut image_hashes = serde_json::Map::new();
+    for r in asset_rows {
+        let name: String = r.get(0);
+        let variant: String = r.get(1);
+        let bytes: Vec<u8> = r.get(2);
+        let obj_key: Option<String> = r.get(3);
+        let digest = obj_key
+            .as_deref()
+            .and_then(|k| k.rsplit('/').next())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                use sha2::{Digest, Sha256};
+                presswright::yarnomancy::hex(&Sha256::digest(&bytes))
+            });
+        if variant == "font" {
+            font_hashes.insert(name, json!(digest));
+        } else if variant == "art" {
+            image_hashes.insert(name, json!(digest));
+        }
+    }
     Ok(json!({
         "revision": s["revision"],
         "source": source["sha"],
         "supplier": key(a, "label")?,
         "author": a["author"],
         "evidence": key(a, "body")?,
+        "fontHashes": font_hashes,
+        "imageHashes": image_hashes,
         "outputs": items
     }))
 }

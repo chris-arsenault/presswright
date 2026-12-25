@@ -16,6 +16,10 @@ fn prop(name: &str) -> V {
         }
         "page" => json!({"type": "integer", "minimum": 0, "description": "Zero-based page index"}),
         "preview" => json!({"type": "boolean", "description": "Preview without committing"}),
+        "isolated" => {
+            json!({"type": "boolean", "description": "Render only the target work isolated from neighbors"})
+        }
+        "change" => json!({"description": "Optional change summary or structured change payload"}),
         "settings" => json!({"type": "object", "description": "Edition settings patch"}),
         "templates" => json!({"type": "object", "description": "Named templates patch"}),
         "target" => {
@@ -120,6 +124,12 @@ pub fn catalog() -> V {
             &[]
         ),
         tool(
+            "inspect_asset",
+            "Inspect one artwork asset's natural dimensions, placements, effective PPI, candidates, renditions and diagnostics.",
+            &["publication", "asset"],
+            &["alternative"]
+        ),
+        tool(
             "read_review_findings",
             "Read review threads across accessible publications. Filter by publication, volume, id, finding, round or status.",
             &[],
@@ -145,9 +155,9 @@ pub fn catalog() -> V {
         ),
         tool(
             "render_spread",
-            "Render facing physical pages to PNG and store a proof URL.",
+            "Render facing physical pages (or isolated single work) to PNG and store a proof URL.",
             &["publication", "id"],
-            &["page", "target", "revision", "alternative"]
+            &["page", "target", "revision", "alternative", "isolated"]
         ),
         tool(
             "render_contact_sheet",
@@ -226,7 +236,7 @@ pub fn catalog() -> V {
         ),
         tool(
             "compare_composition",
-            "Render before and after proofs with volume page delta without committing.",
+            "Render before and after proofs with volume page delta and changed regions without committing.",
             &["publication", "expected", "id"],
             &[
                 "changes",
@@ -234,6 +244,7 @@ pub fn catalog() -> V {
                 "templates",
                 "orders",
                 "volumes",
+                "ids",
                 "page",
                 "target"
             ]
@@ -323,6 +334,7 @@ pub fn catalog() -> V {
                 "templates",
                 "orders",
                 "volumes",
+                "label",
                 "author",
                 "operationKey"
             ]
@@ -397,15 +409,22 @@ pub fn catalog() -> V {
         ),
         tool(
             "propose_source",
-            "Record a pending upstream note, artwork or sequence request without mutating source.",
-            &["publication", "expected", "action", "body"],
-            &["id", "target", "author", "operationKey"]
+            "Record or withdraw a pending upstream note, artwork or sequence request without mutating source.",
+            &["publication", "expected", "action"],
+            &["id", "body", "proposal", "target", "author", "operationKey"]
         ),
         tool(
             "sync_manuscript",
-            "Pull latest Yarnomancy snapshot or push an approved copy-fit proposal.",
+            "Pull latest Yarnomancy snapshot, push an approved copy-fit proposal, or rebind to a working Yarnomancy edition.",
             &["publication", "expected", "action"],
-            &["proposal", "preview", "stamp", "author", "operationKey"]
+            &[
+                "proposal",
+                "edition",
+                "preview",
+                "stamp",
+                "author",
+                "operationKey"
+            ]
         ),
         tool(
             "refresh_package",
@@ -415,9 +434,9 @@ pub fn catalog() -> V {
         ),
         tool(
             "resolve_binding",
-            "Acknowledge one reconciliation finding after inspection.",
+            "Acknowledge one reconciliation finding after inspection, optionally migrating overrides to a confirmed split/merge target passage.",
             &["publication", "expected", "binding"],
-            &["author", "operationKey"]
+            &["part", "author", "operationKey"]
         ),
         tool(
             "register_font",
@@ -472,10 +491,19 @@ mod tests {
     fn every_tool_has_scoped_schema() {
         let tools = catalog();
         let list = tools.as_array().expect("tool array");
-        assert!(list.len() >= 50);
+        assert!(list.len() >= 55);
         let studio = list.iter().find(|t| t["name"] == "studio").unwrap();
         let studio_props = studio["inputSchema"]["properties"].as_object().unwrap();
         assert_eq!(studio_props.len(), 1);
         assert!(studio_props.contains_key("publication"));
+        let inspect = list.iter().find(|t| t["name"] == "inspect_asset").unwrap();
+        assert!(inspect["inputSchema"]["properties"]["asset"].is_object());
+        let edit_alt = list
+            .iter()
+            .find(|t| t["name"] == "edit_alternative")
+            .unwrap();
+        assert!(edit_alt["inputSchema"]["properties"]["label"].is_object());
+        let render = list.iter().find(|t| t["name"] == "render_spread").unwrap();
+        assert!(render["inputSchema"]["properties"]["isolated"].is_object());
     }
 }

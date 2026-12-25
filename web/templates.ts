@@ -17,7 +17,42 @@ export function promote(layers: any[], doc: any) {
     return region;
   });
 }
-export function instantiate(layers: any[], doc: any, style: any) {
+
+export type MeasureLinesFn = (
+  text: string,
+  limit: number,
+  font: number,
+  size: number,
+) => string[];
+
+function estimateChildHeight(child: any, doc: any, measureLines?: MeasureLinesFn): number {
+  if (child.h) return child.h;
+  const fs = child.size || 12;
+  const leading = child.leading || 1.25;
+  let content = child.text;
+  if (!content && child.sourcePart) {
+    const src = doc.parts?.find((p: any) => p.id === child.sourcePart);
+    content = src?.body || "";
+  }
+  if (content) {
+    const clean = String(content).replace(/[*_`#]/g, "");
+    const lines =
+      child.w && measureLines
+        ? measureLines(clean, child.w, child.font || 0, fs).length
+        : child.w
+          ? Math.max(1, Math.ceil((clean.length * fs * 0.55) / Math.max(12, child.w)))
+          : 1;
+    return Math.ceil(lines * fs * leading);
+  }
+  return fs;
+}
+
+export function instantiate(
+  layers: any[],
+  doc: any,
+  style: any,
+  measureLines?: MeasureLinesFn,
+) {
   return layers.flatMap((item) => {
     const layer = { ...item };
     if (layer.slot)
@@ -47,12 +82,14 @@ export function instantiate(layers: any[], doc: any, style: any) {
       layer.missing = true;
     }
     if (layer.children)
-      layer.children = instantiate(layer.children, doc, style);
+      layer.children = instantiate(layer.children, doc, style, measureLines);
     if (layer.fitHeight && layer.children)
       layer.h =
         Math.max(
           layer.minimum || 0,
-          ...layer.children.map((o: any) => (o.y || 0) + (o.h || o.size || 0)),
+          ...layer.children.map(
+            (o: any) => (o.y || 0) + estimateChildHeight(o, doc, measureLines),
+          ),
         ) + (layer.padding || 0);
     return [layer];
   });

@@ -14,7 +14,7 @@ type ScrubberProps = {
   onReset?: () => void;
 };
 
-// Drag horizontally to scrub smoothly; double-click for exact entry.
+// Drag horizontally to scrub smoothly; use Arrow keys when focused; double-click or press Enter for exact entry.
 export function Scrubber({
   label,
   value,
@@ -39,7 +39,39 @@ export function Scrubber({
   return (
     <div
       className="scrubber"
-      title="Drag horizontally to adjust · double-click to type"
+      tabIndex={editing ? -1 : 0}
+      role="slider"
+      aria-label={label}
+      aria-valuemin={min}
+      aria-valuemax={max}
+      aria-valuenow={value}
+      aria-valuetext={`${value.toFixed(precision)}${unit}`}
+      title="Drag horizontally or use Arrow keys · Shift for 5× · Enter/double-click to type"
+      onKeyDown={(e) => {
+        if (editing) return;
+        const mult = e.shiftKey ? 5 : 1;
+        if (e.key === "ArrowRight" || e.key === "ArrowUp") {
+          e.preventDefault();
+          onStart?.();
+          onChange(clamp(value + step * mult));
+        } else if (e.key === "ArrowLeft" || e.key === "ArrowDown") {
+          e.preventDefault();
+          onStart?.();
+          onChange(clamp(value - step * mult));
+        } else if (e.key === "Home") {
+          e.preventDefault();
+          onStart?.();
+          onChange(min);
+        } else if (e.key === "End") {
+          e.preventDefault();
+          onStart?.();
+          onChange(max);
+        } else if (e.key === "Enter") {
+          e.preventDefault();
+          setText(String(Number(value.toFixed(precision))));
+          setEditing(true);
+        }
+      }}
       onPointerDown={(e) => {
         if (editing || (e.target as HTMLElement).closest("button")) return;
         e.currentTarget.setPointerCapture(e.pointerId);
@@ -68,7 +100,11 @@ export function Scrubber({
       <div className="scrubber-fill" style={{ width: `${pct}%` }} />
       <span className="scrubber-label">
         {label}
-        {source && source !== "Default" && <i className="origin-dot">{source[0]}</i>}
+        {source && source !== "Default" && (
+          <i className="origin-dot" title={`Inherited from ${source}`}>
+            {source[0]}
+          </i>
+        )}
       </span>
       {editing ? (
         <input
@@ -99,6 +135,7 @@ export function Scrubber({
         <button
           className="scrubber-reset"
           title="Reset to inherited"
+          aria-label={`Reset ${label}`}
           onClick={(e) => {
             e.stopPropagation();
             onStart?.();
@@ -116,24 +153,41 @@ export function Segmented<T extends string>({
   options,
   value,
   onChange,
+  source,
+  onReset,
 }: {
   options: Array<{ value: NoInfer<T>; label: string; icon?: React.ReactNode }>;
   value: T;
   onChange: (v: NoInfer<T>) => void;
+  source?: string;
+  onReset?: () => void;
 }) {
   return (
-    <div className="segmented" role="group">
-      {options.map((opt) => (
-        <button
-          key={opt.value}
-          className={value === opt.value ? "active" : ""}
-          onClick={() => onChange(opt.value)}
-          title={opt.label}
-        >
-          {opt.icon}
-          <span>{opt.label}</span>
-        </button>
-      ))}
+    <div className="segmented-wrap">
+      <div className="segmented" role="group">
+        {options.map((opt) => (
+          <button
+            key={opt.value}
+            className={value === opt.value ? "active" : ""}
+            aria-pressed={value === opt.value}
+            onClick={() => onChange(opt.value)}
+            title={opt.label}
+          >
+            {opt.icon}
+            <span>{opt.label}</span>
+          </button>
+        ))}
+      </div>
+      {source && source !== "Default" && (
+        <span className="origin-chip" title={`From ${source}`}>
+          {source[0]}
+          {onReset && source === "Work" && (
+            <button className="ghost-sm" title="Reset to inherited" onClick={onReset}>
+              ×
+            </button>
+          )}
+        </span>
+      )}
     </div>
   );
 }
@@ -153,14 +207,25 @@ export function SwatchPicker({
   label,
   value,
   onChange,
+  source,
+  onReset,
 }: {
   label: string;
   value: string;
   onChange: (hex: string) => void;
+  source?: string;
+  onReset?: () => void;
 }) {
   return (
     <div className="swatch-row">
-      <span>{label}</span>
+      <span>
+        {label}
+        {source && source !== "Default" && (
+          <i className="origin-dot" title={`Inherited from ${source}`}>
+            {source[0]}
+          </i>
+        )}
+      </span>
       <div className="swatches">
         {SWATCHES.map((hex) => (
           <button
@@ -168,6 +233,7 @@ export function SwatchPicker({
             className={value?.toLowerCase() === hex ? "swatch active" : "swatch"}
             style={{ background: hex }}
             title={hex}
+            aria-label={`${label} ${hex}`}
             onClick={() => onChange(hex)}
           />
         ))}
@@ -178,6 +244,11 @@ export function SwatchPicker({
             onChange={(e) => onChange(e.target.value)}
           />
         </label>
+        {onReset && source === "Work" && (
+          <button className="ghost-sm" title="Reset to inherited" onClick={onReset}>
+            <RotateCcw />
+          </button>
+        )}
       </div>
     </div>
   );

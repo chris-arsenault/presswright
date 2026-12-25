@@ -1,9 +1,16 @@
 import { create } from "zustand";
 import { send } from "./api";
 
-export type ViewMode = "Proof" | "Storyboard" | "Pages" | "Production";
+export type ViewMode =
+  | "Publication"
+  | "Proof"
+  | "Storyboard"
+  | "Pages"
+  | "Compare"
+  | "Production";
 export type RailTab = "Design" | "Art" | "Review" | "History";
-export type ProofMode = "Clean" | "Guides" | "Binding" | "Grayscale" | "Reading";
+export type LeftTab = "Works" | "Outline" | "Notes" | "Assets";
+export type ProofMode = "Clean" | "Guides" | "Binding" | "Bleed" | "Grayscale" | "Reading";
 
 export function mergePatch(target: any, patch: any): any {
   if (patch === null || typeof patch !== "object" || Array.isArray(patch)) {
@@ -21,17 +28,40 @@ export function mergePatch(target: any, patch: any): any {
   return out;
 }
 
+function deepEqual(a: any, b: any): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") {
+    return Object.is(a, b);
+  }
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  if (Array.isArray(a)) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!deepEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const ak = Object.keys(a).filter((k) => a[k] !== undefined);
+  const bk = Object.keys(b).filter((k) => b[k] !== undefined);
+  if (ak.length !== bk.length) return false;
+  for (const k of ak) {
+    if (!Object.prototype.hasOwnProperty.call(b, k)) return false;
+    if (!deepEqual(a[k], b[k])) return false;
+  }
+  return true;
+}
+
 function diffState(committed: any, draft: any) {
   const payload: Record<string, any> = {};
-  if (JSON.stringify(committed.settings) !== JSON.stringify(draft.settings)) {
+  if (!deepEqual(committed.settings || {}, draft.settings || {})) {
     payload.settings = buildNullDiff(committed.settings || {}, draft.settings || {});
   }
-  if (JSON.stringify(committed.templates) !== JSON.stringify(draft.templates)) {
+  if (!deepEqual(committed.templates || {}, draft.templates || {})) {
     payload.templates = buildNullDiff(committed.templates || {}, draft.templates || {});
   }
   if (
-    JSON.stringify(committed.orders) !== JSON.stringify(draft.orders) ||
-    JSON.stringify(committed.volumes) !== JSON.stringify(draft.volumes)
+    !deepEqual(committed.orders || [], draft.orders || []) ||
+    !deepEqual(committed.volumes || [], draft.volumes || [])
   ) {
     payload.orders = draft.orders;
     payload.volumes = draft.volumes;
@@ -44,7 +74,7 @@ function diffState(committed: any, draft: any) {
   for (const id of allIds) {
     const a = committed.design?.[id] || {};
     const b = draft.design?.[id] || {};
-    if (JSON.stringify(a) !== JSON.stringify(b)) {
+    if (!deepEqual(a, b)) {
       changes.push({ id, patch: buildNullDiff(a, b) });
     }
   }
@@ -66,9 +96,9 @@ function buildNullDiff(before: any, after: any): any {
   const out: Record<string, any> = {};
   const keys = new Set([...Object.keys(before), ...Object.keys(after)]);
   for (const k of keys) {
-    if (!(k in after)) {
-      out[k] = null;
-    } else if (JSON.stringify(before[k]) !== JSON.stringify(after[k])) {
+    if (!(k in after) || after[k] === undefined) {
+      if (before[k] !== undefined) out[k] = null;
+    } else if (!deepEqual(before[k], after[k])) {
       out[k] = buildNullDiff(before[k], after[k]);
     }
   }
@@ -91,12 +121,16 @@ export interface StudioStore {
 
   view: ViewMode;
   rail: RailTab;
+  leftTab: LeftTab;
   proofMode: ProofMode;
   zoom: number;
   context: boolean;
   single: boolean;
+  sandbox: boolean;
   leftOpen: boolean;
   rightOpen: boolean;
+  jumpOpen: boolean;
+  syncOpen: boolean;
 
   docId: string;
   vol: number;
@@ -104,31 +138,47 @@ export interface StudioStore {
   search: string;
   collapsedGroups: string[];
   batchSelected: string[];
+  assetDimensions: Record<string, { width: number; height: number }>;
+  savedView: {
+    view: ViewMode;
+    docId: string;
+    vol: number;
+    pageIdx: number;
+    zoom: number;
+    target: any;
+  } | null;
 
   target: any;
   selectedSlot: string;
   auditionAsset: string;
   cropMode: boolean;
   layerPath: string[];
-  pinDraft: { page: number; region: number[]; owner: string } | null;
+  pinDraft: { page: number; region: number[]; owner: string; part?: string; quote?: string } | null;
 
   init: (book: any, state: any) => void;
   syncFromServer: (state: any, book?: any) => void;
   setToast: (msg: string) => void;
   setView: (view: ViewMode) => void;
   setRail: (rail: RailTab) => void;
+  setLeftTab: (tab: LeftTab) => void;
   setProofMode: (mode: ProofMode) => void;
   setZoom: (zoom: number) => void;
-  toggleContext: () => void;
+  toggleContext: (folio?: number) => void;
   toggleSingle: () => void;
+  toggleSandbox: () => void;
   toggleLeft: () => void;
   toggleRight: () => void;
+  setJumpOpen: (open: boolean) => void;
+  setSyncOpen: (open: boolean) => void;
   setSearch: (q: string) => void;
   toggleGroup: (group: string) => void;
   toggleBatch: (id: string) => void;
   clearBatch: () => void;
+  recordAssetDimensions: (asset: string, width: number, height: number) => void;
 
-  openDoc: (id: string) => void;
+  openDoc: (id: string, pageIdx?: number) => void;
+  jumpToDiagnostic: (id: string, pageIdx?: number, target?: any) => void;
+  returnFromDiagnostic: () => void;
   setVol: (vol: number) => void;
   setPageIdx: (page: number) => void;
   setTarget: (target: any) => void;
@@ -136,7 +186,9 @@ export interface StudioStore {
   setAuditionAsset: (asset: string) => void;
   setCropMode: (on: boolean) => void;
   setLayerPath: (path: string[]) => void;
-  setPinDraft: (pin: { page: number; region: number[]; owner: string } | null) => void;
+  setPinDraft: (
+    pin: { page: number; region: number[]; owner: string; part?: string; quote?: string } | null,
+  ) => void;
   setBranch: (branch: string, state: any) => void;
 
   // Local-first mutations: zero network/DB calls!
@@ -166,12 +218,16 @@ export const useStudio = create<StudioStore>((set, get) => ({
 
   view: "Proof",
   rail: "Design",
+  leftTab: "Works",
   proofMode: "Clean",
   zoom: 100,
   context: false,
   single: false,
+  sandbox: false,
   leftOpen: typeof window !== "undefined" ? window.innerWidth > 960 : true,
   rightOpen: typeof window !== "undefined" ? window.innerWidth > 760 : true,
+  jumpOpen: false,
+  syncOpen: false,
 
   docId: "",
   vol: 0,
@@ -179,6 +235,8 @@ export const useStudio = create<StudioStore>((set, get) => ({
   search: "",
   collapsedGroups: [],
   batchSelected: [],
+  assetDimensions: {},
+  savedView: null,
 
   target: null,
   selectedSlot: "lead",
@@ -204,22 +262,55 @@ export const useStudio = create<StudioStore>((set, get) => ({
 
   syncFromServer: (state, book) => {
     const cur = get();
+    const nextCommitted = structuredClone(state);
+    if (!cur.dirty) {
+      set({
+        ...(book ? { book } : {}),
+        committed: nextCommitted,
+        draft: structuredClone(state),
+      });
+      return;
+    }
+    const nextDraft = structuredClone(cur.draft);
+    for (const k of [
+      "threads",
+      "proposals",
+      "pendingSource",
+      "reconciliation",
+      "alternatives",
+      "releases",
+      "history",
+      "revision",
+      "undo",
+      "redo",
+      "fonts",
+    ]) {
+      if (k in nextCommitted) nextDraft[k] = structuredClone(nextCommitted[k]);
+    }
     set({
       ...(book ? { book } : {}),
-      committed: structuredClone(state),
-      ...(cur.dirty ? {} : { draft: structuredClone(state) }),
+      committed: nextCommitted,
+      draft: nextDraft,
     });
   },
 
   setToast: (toast) => set({ toast }),
   setView: (view) => set({ view, cropMode: false, pinDraft: null }),
   setRail: (rail) => set({ rail, rightOpen: true }),
+  setLeftTab: (leftTab) => set({ leftTab, leftOpen: true }),
   setProofMode: (proofMode) => set({ proofMode }),
   setZoom: (zoom) => set({ zoom: Math.max(40, Math.min(240, Math.round(zoom))) }),
-  toggleContext: () => set((s) => ({ context: !s.context })),
+  toggleContext: (folio) =>
+    set((s) => ({
+      context: !s.context,
+      pageIdx: !s.context && folio && folio > 0 ? folio - 1 : 0,
+    })),
   toggleSingle: () => set((s) => ({ single: !s.single })),
+  toggleSandbox: () => set((s) => ({ sandbox: !s.sandbox })),
   toggleLeft: () => set((s) => ({ leftOpen: !s.leftOpen })),
   toggleRight: () => set((s) => ({ rightOpen: !s.rightOpen })),
+  setJumpOpen: (jumpOpen) => set({ jumpOpen }),
+  setSyncOpen: (syncOpen) => set({ syncOpen }),
   setSearch: (search) => set({ search }),
   toggleGroup: (group) =>
     set((s) => ({
@@ -234,8 +325,14 @@ export const useStudio = create<StudioStore>((set, get) => ({
         : [...s.batchSelected, id],
     })),
   clearBatch: () => set({ batchSelected: [] }),
+  recordAssetDimensions: (asset, width, height) =>
+    set((s) => {
+      const prev = s.assetDimensions[asset];
+      if (prev && prev.width === width && prev.height === height) return s;
+      return { assetDimensions: { ...s.assetDimensions, [asset]: { width, height } } };
+    }),
 
-  openDoc: (id) => {
+  openDoc: (id, pageIdx = 0) => {
     const s = get();
     if (!s.book?.docs?.[id]) {
       set({ toast: "Work not present in current source" });
@@ -245,13 +342,50 @@ export const useStudio = create<StudioStore>((set, get) => ({
     set({
       docId: id,
       vol: destVol >= 0 ? destVol : s.vol,
-      pageIdx: 0,
+      pageIdx: Math.max(0, pageIdx),
       view: "Proof",
       target: null,
       selectedSlot: "lead",
       auditionAsset: "",
       cropMode: false,
       layerPath: [],
+      pinDraft: null,
+    });
+  },
+
+  jumpToDiagnostic: (id, pageIdx = 0, target = null) => {
+    const s = get();
+    const snapshot = s.savedView || {
+      view: s.view,
+      docId: s.docId,
+      vol: s.vol,
+      pageIdx: s.pageIdx,
+      zoom: s.zoom,
+      target: s.target,
+    };
+    const destVol = id
+      ? s.draft.orders.findIndex((o: string[]) => o.includes(id))
+      : s.vol;
+    set({
+      savedView: snapshot,
+      ...(id && s.book?.docs?.[id] ? { docId: id } : {}),
+      vol: destVol >= 0 ? destVol : s.vol,
+      pageIdx: Math.max(0, pageIdx),
+      view: "Proof",
+      context: !id,
+      target,
+      cropMode: false,
+      pinDraft: null,
+    });
+  },
+
+  returnFromDiagnostic: () => {
+    const s = get();
+    if (!s.savedView) return;
+    set({
+      ...s.savedView,
+      savedView: null,
+      cropMode: false,
       pinDraft: null,
     });
   },
@@ -303,8 +437,7 @@ export const useStudio = create<StudioStore>((set, get) => ({
     const undo = pushUndo
       ? [...s.localUndo, structuredClone(s.draft)].slice(-MAX_LOCAL_UNDO)
       : s.localUndo;
-    const isDirty =
-      JSON.stringify(diffState(s.committed, next)) !== "{}";
+    const isDirty = Object.keys(diffState(s.committed, next)).length > 0;
     set({
       draft: next,
       localUndo: undo,
@@ -362,7 +495,7 @@ export const useStudio = create<StudioStore>((set, get) => ({
     const prev = s.localUndo[s.localUndo.length - 1];
     const undo = s.localUndo.slice(0, -1);
     const redo = [...s.localRedo, structuredClone(s.draft)].slice(-MAX_LOCAL_UNDO);
-    const isDirty = JSON.stringify(diffState(s.committed, prev)) !== "{}";
+    const isDirty = Object.keys(diffState(s.committed, prev)).length > 0;
     set({ draft: prev, localUndo: undo, localRedo: redo, dirty: isDirty });
   },
 
@@ -372,7 +505,7 @@ export const useStudio = create<StudioStore>((set, get) => ({
     const next = s.localRedo[s.localRedo.length - 1];
     const redo = s.localRedo.slice(0, -1);
     const undo = [...s.localUndo, structuredClone(s.draft)].slice(-MAX_LOCAL_UNDO);
-    const isDirty = JSON.stringify(diffState(s.committed, next)) !== "{}";
+    const isDirty = Object.keys(diffState(s.committed, next)).length > 0;
     set({ draft: next, localUndo: undo, localRedo: redo, dirty: isDirty });
   },
 
@@ -399,10 +532,15 @@ export const useStudio = create<StudioStore>((set, get) => ({
     set({ saving: true });
     try {
       const op = s.branch ? "edit_alternative" : "apply_change_set";
+      const opKey =
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID()
+          : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
       await send(op, {
         expected: s.committed.revision,
         ...(s.branch ? { alternative: s.branch } : {}),
         label: label || s.lastLabel || "Edit layout",
+        operationKey: opKey,
         ...diff,
       });
       const fresh = await send("state", s.branch ? { alternative: s.branch } : {});

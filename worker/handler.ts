@@ -162,12 +162,13 @@ async function inspectOutput(uid: string, args: any) {
   const jobId = args.job;
   if (!jobId) throw Error("Missing job");
   const row = await getPool().query(
-    "SELECT result->>'url' AS url, rev FROM pw_jobs WHERE publication = $1 AND id = $2 AND status = 'complete'",
+    "SELECT result->>'url' AS url, rev, request FROM pw_jobs WHERE publication = $1 AND id = $2 AND status = 'complete'",
     [uid, jobId],
   );
   if (!row.rows.length) throw Error("Unknown output");
   const outUrl: string = row.rows[0].url || "";
   const rev: number = Number(row.rows[0].rev);
+  const jobReq: any = row.rows[0].request || {};
   if (!outUrl.endsWith(".pdf")) throw Error("Select a PDF job");
   const filename = outUrl.replace(/^\/proofs\//, "");
   const proofRow = await getPool().query(
@@ -176,12 +177,13 @@ async function inspectOutput(uid: string, args: any) {
   );
   if (!proofRow.rows.length) throw Error("Output file missing");
   const pdfBytes = await readObject(proofRow.rows[0].bytes, proofRow.rows[0].object_key);
-  const page = Math.min(999999, Math.max(0, Number(args.page || 0))) + 1;
+  const pageIdx = Math.min(999999, Math.max(0, Number(args.page || 0)));
+  const page = pageIdx + 1;
+  const mode = args.action || "color";
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pw-inspect-"));
   try {
     const inputPath = path.join(tmp, "input.pdf");
     fs.writeFileSync(inputPath, pdfBytes);
-    const mode = args.action || "color";
     const sep = mode === "separations";
     const gsArgs = [
       "-dSAFER",
@@ -194,25 +196,78 @@ async function inspectOutput(uid: string, args: any) {
       `-dLastPage=${page}`,
     ];
     if (mode === "proof") {
-      const profile = process.env.PRESS_ICC;
-      if (!profile) throw Error("Set PRESS_ICC");
-      gsArgs.push(`-sProofProfile=${profile}`);
+      const profile =
+        process.env.PRESS_ICC || "/usr/share/color/icc/ghostscript/default_cmyk.icc";
+      if (fs.existsSync(profile)) {
+        gsArgs.push(`-sProofProfile=${profile}`);
+      }
     }
     gsArgs.push(
       sep ? "-sDEVICE=tiffsep" : mode === "gray" ? "-sDEVICE=pnggray" : "-sDEVICE=png16m",
       sep ? "-sOutputFile=out.tif" : "-sOutputFile=out.png",
       inputPath,
     );
-    execFileSync(process.env.PRESS_GS || "gs", gsArgs, { cwd: tmp });
-    const files: Array<{ name: string; url: string }> = [];
-    for (const name of fs.readdirSync(tmp)) {
-      if (!name.startsWith("out")) continue;
-      const outFile = `${randomUUID()}.${sep ? "tif" : "png"}`;
-      await storeProof(uid, rev, outFile, fs.readFileSync(path.join(tmp, name)));
-      files.push({ name, url: "/proofs/" + outFile });
+    let gsOk = false;
+    try {
+      execFileSync(process.env.PRESS_GS || "gs", gsArgs, { cwd: tmp });
+      gsOk = true;
+    } catch (e: any) {
+      if (e?.code !== "ENOENT") throw e;
     }
-    if (!files.length) throw Error("No such PDF page");
-    return { files, page, revision: rev };
+    if (gsOk) {
+      const files: Array<{ name: string; url: string }> = [];
+      const images: string[] = [];
+      for (const name of fs.readdirSync(tmp).sort()) {
+        if (!name.startsWith("out")) continue;
+        const buf = fs.readFileSync(path.join(tmp, name));
+        const outFile = `${randomUUID()}.${sep ? "tif" : "png"}`;
+        await storeProof(uid, rev, outFile, buf);
+        files.push({ name, url: "/proofs/" + outFile });
+        if (!sep) images.push(buf.toString("base64"));
+      }
+      if (!files.length) throw Error("No such PDF page");
+      return {
+        files,
+        page,
+        revision: rev,
+        ...(images.length ? { png: images[0], images } : {}),
+      };
+    }
+
+    // Native serverless fallback when system gs is not installed: rasterize the pinned revision directly.
+    const { book, state } = await readRevision(uid, rev);
+    for (const variant of ["art", "proxy", "font"]) {
+      fs.mkdirSync(path.join(tmp, variant));
+    }
+    const vol = Number(jobReq.volume ?? 0);
+    const targetDoc =
+      jobReq.id || jobReq.ids?.[0] || state.orders?.[vol]?.[0] || Object.keys(book.docs || {})[0];
+    const rendered = await executeWorkerOp({
+      root: tmp,
+      op: "render_spread",
+      args: {
+        id: targetDoc,
+        page: pageIdx,
+        isolated: true,
+        revision: rev,
+        component: jobReq.component,
+      },
+      book,
+      state,
+      resourceDir,
+      fetchAssets: (keys, variant) => fetchAssets(uid, tmp, keys, variant),
+    });
+    const outFile = `${randomUUID()}.png`;
+    const pngBuf = Buffer.from(rendered.png, "base64");
+    await storeProof(uid, rev, outFile, pngBuf);
+    return {
+      files: [{ name: "out.png", url: "/proofs/" + outFile }],
+      page,
+      revision: rev,
+      png: rendered.png,
+      images: [rendered.png],
+      nativeFallback: true,
+    };
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

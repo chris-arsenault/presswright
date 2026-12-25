@@ -25,18 +25,21 @@ export function volumeComposer() {
       })),
       s,
     );
-    const base = { ...defaults, ...s.settings };
+    const base = { ...defaults, ...s.settings, ...(s.settings?.volumeStyles?.[vol] || {}) };
     const pages: Page[] = [],
       toc: any[] = [],
       counts = new Map<string, number>(),
-      index = new Map<string, Set<number>>();
+      index = new Map<string, Set<string>>();
+    const roman = (n: number) =>
+      ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X"][n] || String(n + 1);
     const rows = Math.max(1, Math.floor((base.h - 2 * base.margin - 56) / 21));
     function generated(kind: string): Page {
+      const folio = pages.length + 1;
       const page: Page = {
         id: "",
         generated: kind,
         index: pages.length,
-        folio: pages.length + 1,
+        folio,
         w: base.w,
         h: base.h,
         ops: [
@@ -48,7 +51,46 @@ export function volumeComposer() {
             y: 0,
             w: base.w,
             h: base.h,
+            furniture: true,
           },
+          ...(kind !== "Blank" && !kind.startsWith("Reserved")
+            ? [
+                {
+                  type: "text",
+                  text: kind.toUpperCase(),
+                  x: base.margin,
+                  y: 29,
+                  size: 7.4,
+                  font: 1,
+                  color: base.accent,
+                  w: fonts[1].getAdvanceWidth(kind.toUpperCase(), 7.4),
+                  tracking: 1.1,
+                  furniture: true,
+                },
+                {
+                  type: "box",
+                  color: base.accent,
+                  x: base.margin,
+                  y: 38,
+                  w: base.w - 2 * base.margin - (base.gutter || 0),
+                  h: 0.55,
+                  furniture: true,
+                },
+                {
+                  type: "text",
+                  text: String(folio),
+                  x: base.w / 2 - fonts[0].getAdvanceWidth(String(folio), 9) / 2,
+                  y: base.h - 17,
+                  size: 9,
+                  font: 0,
+                  color: base.accent,
+                  part: "folio",
+                  w: fonts[0].getAdvanceWidth(String(folio), 9),
+                  tracking: 0,
+                  furniture: true,
+                },
+              ]
+            : []),
         ],
         issues: [],
       };
@@ -222,11 +264,12 @@ export function volumeComposer() {
         } else pages.push(p);
         counts.set(d.id, n + 1);
         if (base.index) {
+          const prefix = s.orders.length > 1 ? `${roman(vol)}·` : "";
           const add = (term: string) => {
             term = base.synonyms?.[term] ?? term;
             if (!term) return;
             if (!index.has(term)) index.set(term, new Set());
-            index.get(term)!.add(folio);
+            index.get(term)!.add(`${prefix}${folio}`);
           };
           if (!n)
             for (const term of t.indexTerms || d.indexTerms || [d.title])
@@ -309,7 +352,35 @@ export function volumeComposer() {
             })),
         ),
       );
-    if (base.index)
+    if (base.index) {
+      if (resolveLocators && s.orders.length > 1) {
+        for (let ov = 0; ov < s.orders.length; ov++) {
+          if (ov === vol) continue;
+          const otherPages = paginate(book, s, ov, false).pages;
+          const prefix = `${roman(ov)}·`;
+          const seenDocs = new Set<string>();
+          for (const opage of otherPages) {
+            for (const ownerId of Object.keys(opage.owners || (opage.id ? { [opage.id]: 0 } : {}))) {
+              const odoc = book.docs[ownerId];
+              if (!odoc) continue;
+              const ot = style(odoc, s);
+              const addOther = (term: string) => {
+                term = base.synonyms?.[term] ?? term;
+                if (!term) return;
+                if (!index.has(term)) index.set(term, new Set());
+                index.get(term)!.add(`${prefix}${opage.folio}`);
+              };
+              if (!seenDocs.has(ownerId)) {
+                seenDocs.add(ownerId);
+                for (const term of ot.indexTerms || odoc.indexTerms || [odoc.title])
+                  addOther(term);
+              }
+              for (const op of opage.ops)
+                for (const term of ot.parts?.[op.part]?.indexTerms || []) addOther(term);
+            }
+          }
+        }
+      }
       directory(
         "Index",
         Array.from(index, ([title, refs]) => ({
@@ -317,6 +388,7 @@ export function volumeComposer() {
           page: [...refs].join(", "),
         })).sort((a, b) => a.title.localeCompare(b.title, "en")),
       );
+    }
     if (
       Number.isInteger(base.signature) &&
       base.signature > 1 &&

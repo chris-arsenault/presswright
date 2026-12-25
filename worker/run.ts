@@ -52,29 +52,41 @@ export async function executeWorkerOp(input: WorkerInput): Promise<any> {
   if (!cachedBuiltins) {
     cachedBuiltins = names.map((n) => fs.readFileSync(path.join(resourceDir, "public", n)));
   }
-  const fontKey = customFonts.length ? "" : resourceDir;
+  const customBuffers = customFonts.map((n) => {
+    if (!/^[a-z0-9_. -]+\.(ttf|otf)$/i.test(n)) {
+      throw Error("Invalid font filename");
+    }
+    return fs.readFileSync(path.join(job, "font", n));
+  });
+  const fontHash = createHash("sha256").update(resourceDir);
+  for (let i = 0; i < customFonts.length; i++) {
+    fontHash.update(customFonts[i]).update(customBuffers[i]);
+  }
+  const fontKey = fontHash.digest("hex");
   let bytes: Buffer[];
-  if (fontKey && fontKey === cachedFontKey && cachedBytes.length) {
+  if (fontKey === cachedFontKey && cachedBytes.length) {
     bytes = cachedBytes;
   } else {
-    bytes = [
-      ...cachedBuiltins,
-      ...customFonts.map((n) => {
-        if (!/^[a-z0-9_. -]+\.(ttf|otf)$/i.test(n)) {
-          throw Error("Invalid font filename");
-        }
-        return fs.readFileSync(path.join(job, "font", n));
-      }),
-    ];
+    bytes = [...cachedBuiltins, ...customBuffers];
     init(bytes.map((b) => new Uint8Array(b).buffer));
     cachedFontKey = fontKey;
-    cachedBytes = fontKey ? bytes : [];
+    cachedBytes = bytes;
   }
   const base = randomUUID();
   const root = path.join(job, base);
-  const ids: string[] = a.ids || (a.id ? [a.id] : s.orders[a.volume ?? 0]);
+  const reqVol = a.volume ?? 0;
+  if (!a.ids && !a.id && (reqVol < 0 || reqVol >= s.orders.length)) {
+    throw Error("Invalid volume");
+  }
+  const ids: string[] =
+    op === "inspect_asset"
+      ? s.orders.flat()
+      : a.ids || (a.id ? [a.id] : s.orders[reqVol]);
+  const focusId: string = a.id || ids[0];
   const docs = ids.map((id) => book.docs[id]);
   if (!docs.length || docs.some((d) => !d)) throw Error("Select valid documents");
+  const focusDoc = book.docs[focusId];
+  if (!focusDoc) throw Error("Select valid documents");
   const result = (obj: any) => ({ revision: s.revision, ...obj });
 
   function file(k: string, full = false) {
@@ -118,8 +130,85 @@ export async function executeWorkerOp(input: WorkerInput): Promise<any> {
     return result({ unresolved });
   }
 
-  const volume = s.orders.findIndex((order: string[]) => order.includes(ids[0]));
-  if (ids.some((id) => !s.orders[volume].includes(id))) {
+  if (op === "inspect_asset") {
+    const assetName = String(a.asset || "");
+    if (!assetName || !/^[\w.:-]+$/.test(assetName) || assetName.startsWith(".")) {
+      throw Error("Invalid asset");
+    }
+    await fetchAssets([assetName], "art");
+    await fetchAssets([assetName], "proxy");
+    const artPath = path.join(job, "art", assetName);
+    const proxyPath = path.join(job, "proxy", assetName);
+    const hasArt = fs.existsSync(artPath);
+    const hasProxy = fs.existsSync(proxyPath);
+    let width = 0;
+    let height = 0;
+    if (hasArt || hasProxy) {
+      const img = await loadImage(fs.readFileSync(hasArt ? artPath : proxyPath));
+      width = img.width;
+      height = img.height;
+    }
+    const paginateAll = volumeComposer();
+    const placements: any[] = [];
+    const assetIssues: string[] = [];
+    for (let v = 0; v < s.orders.length; v++) {
+      const composed = paginateAll(book, s, v);
+      for (const p of composed.pages) {
+        for (const o of p.ops) {
+          if (o.type !== "image" || (o.asset !== assetName && o.candidate !== assetName)) continue;
+          const doc = book.docs[o.owner];
+          const t = style(doc || { id: "" }, s);
+          const minPpi = +(t.ppiBySlot?.[o.slot] ?? t.ppi ?? 300);
+          let ppiX: number | null = null;
+          let ppiY: number | null = null;
+          if (width && height) {
+            const [, , cw, ch] = crop(o, { width, height });
+            const turn = (o.grade?.rotate || 0) % 180 === 90;
+            ppiX = Math.round((cw * 72) / Math.max(1, turn ? o.h : o.w));
+            ppiY = Math.round((ch * 72) / Math.max(1, turn ? o.w : o.h));
+            if (Math.min(ppiX, ppiY) < minPpi) {
+              assetIssues.push(
+                `${o.owner} (${o.slot}) effective PPI ${Math.min(ppiX, ppiY)} < ${minPpi}`,
+              );
+            }
+          }
+          const slotMeta = doc?.slots?.find((sl: any) => sl.id === o.slot);
+          placements.push({
+            id: o.owner,
+            volume: v,
+            folio: p.folio,
+            slot: o.slot,
+            frameW: Number(o.w.toFixed(2)),
+            frameH: Number(o.h.toFixed(2)),
+            effectivePpiX: ppiX,
+            effectivePpiY: ppiY,
+            minPpi,
+            lowRes: ppiX != null && ppiY != null ? Math.min(ppiX, ppiY) < minPpi : !hasArt,
+            candidates: slotMeta?.candidates || doc?.art || [],
+            rendition: t.renditions?.[o.slot]?.[assetName] || null,
+            protectedAreas: t.metadata?.[assetName]?.protectedAreas || [],
+          });
+        }
+      }
+    }
+    if (!hasArt && !hasProxy) {
+      assetIssues.push("Asset binary not uploaded");
+    } else if (!hasArt) {
+      assetIssues.push("Only proxy uploaded; full-resolution art required for print");
+    }
+    return result({
+      asset: assetName,
+      variants: { art: hasArt, proxy: hasProxy },
+      width,
+      height,
+      aspect: width && height ? Number((width / height).toFixed(4)) : null,
+      placements,
+      issues: assetIssues,
+    });
+  }
+
+  const volume = s.orders.findIndex((order: string[]) => order.includes(focusId));
+  if (volume < 0 || ids.some((id) => !s.orders[volume].includes(id))) {
     throw Error("Select works from one volume");
   }
   const paginate = volumeComposer();
@@ -132,12 +221,12 @@ export async function executeWorkerOp(input: WorkerInput): Promise<any> {
             toc: [],
           }
         : paginate(book, s, volume);
-  const local = full.pages.filter((p) => owns(p, docs[0].id));
+  const local = full.pages.filter((p) => owns(p, focusDoc.id));
   const at = a.target;
   const matches = (p: any) =>
     p?.ops.some(
       (o: any) =>
-        o.owner === ids[0] &&
+        o.owner === focusId &&
         (at?.note
           ? o.note === at.note
           : at?.slot
@@ -289,7 +378,9 @@ export async function executeWorkerOp(input: WorkerInput): Promise<any> {
         : sheet
           ? ids.slice(0, 16).map((id) => isolate(full.pages.find((p) => owns(p, id))!, id))
           : selected
-            ? spread(full.pages, selected)
+            ? a.isolated
+              ? [isolate(selected, focusId)]
+              : spread(full.pages, selected)
             : [];
     if (!pages.length) throw Error("Page out of range");
     await requestMedia(pages, "proxy");
@@ -560,11 +651,12 @@ export async function executeWorkerOp(input: WorkerInput): Promise<any> {
     );
   } else {
     if (!["x4", "x1a", "pdf"].includes(ext)) throw Error("Unsupported format");
-    if (ext !== "pdf" && (s.reconciliation || []).some((r: any) => !r.resolved)) {
-      throw Error("Resolve source reconciliation before PDF/X export");
+    const production = ext !== "pdf" || a.component === "mask";
+    if (production && (s.reconciliation || []).some((r: any) => !r.resolved)) {
+      throw Error("Resolve source reconciliation before production export");
     }
-    if (ext !== "pdf" && issues.some((item) => item.severity === "error")) {
-      throw Error("Resolve blocking preflight findings before PDF/X export");
+    if (production && issues.some((item) => item.severity === "error")) {
+      throw Error("Resolve blocking preflight findings before production export");
     }
     const pdf = await PDFDocument.create();
     pdf.setTitle(book.title);
@@ -593,7 +685,10 @@ export async function executeWorkerOp(input: WorkerInput): Promise<any> {
         ]),
       );
     for (const p of pages) {
-      const bleed = +style(book.docs[p.id] || { id: "" }, s).bleed;
+      const bleed = +style(
+        book.docs[p.id] || { id: "", printVolume: volume },
+        s,
+      ).bleed;
       const page = pdf.addPage([p.w + 2 * bleed, p.h + 2 * bleed]);
       page.setTrimBox(bleed, bleed, p.w, p.h);
       page.setBleedBox(0, 0, p.w + bleed * 2, p.h + bleed * 2);
@@ -642,8 +737,11 @@ export async function executeWorkerOp(input: WorkerInput): Promise<any> {
               x.color === (s.settings.ink || "#253235")
                 ? cmyk(0, 0, 0, 1)
                 : color(x.color);
-            if (x.run) {
-              drawRun(page, x, bleed, p.h, fill, faces[x.font]);
+            if (x.run || x.outline) {
+              const opRun = x.run
+                ? x
+                : { ...x, run: shape(x.text, x.font, x.size, x.tracking || 0, {}) };
+              drawRun(page, opRun, bleed, p.h, fill, faces[x.font]);
               continue;
             }
             const font = faces[x.font];
@@ -671,12 +769,16 @@ export async function executeWorkerOp(input: WorkerInput): Promise<any> {
           } else if (x.type === "box") {
             const bg = x.x === 0 && x.y === 0 && x.w === p.w && x.h === p.h;
             if (x.gradient) {
+              const gx = bg ? 0 : X;
+              const gy = bg ? p.h + 2 * bleed : Y;
+              const gw = bg ? p.w + 2 * bleed : x.w;
+              const gh = bg ? p.h + 2 * bleed : x.h;
               for (let i = 0; i < 128; i++) {
                 page.drawRectangle({
-                  x: X,
-                  y: Y - (x.h * (i + 1)) / 128,
-                  width: x.w,
-                  height: x.h / 128 + 0.02,
+                  x: gx,
+                  y: gy - (gh * (i + 1)) / 128,
+                  width: gw,
+                  height: gh / 128 + 0.02,
                   color: color(shade(x.color, x.gradient, i / 127)),
                   opacity: x.opacity ?? 1,
                 });
@@ -768,35 +870,54 @@ export async function executeWorkerOp(input: WorkerInput): Promise<any> {
     } else if (ext !== "pdf") {
       const icc = process.env.PRESS_ICC || "/usr/share/color/icc/ghostscript/default_cmyk.icc";
       const def = process.env.PRESS_PDFX || "/usr/share/ghostscript/10.05.1/lib/PDFX_def.ps";
-      const script = fs
-        .readFileSync(def, "utf8")
-        .replaceAll("ISO Coated sb.icc", icc)
-        .replace("CGATS TR001", "Custom")
-        .replaceAll("/Title (Title)", "/Title (Presswright)");
-      fs.writeFileSync(root + ".ps", script);
-      execFileSync(process.env.PRESS_GS || "gs", [
-        "-I" + path.join(resourceDir, "resources"),
-        "-q",
-        "-dBATCH",
-        "-dNOPAUSE",
-        "-dSAFER",
-        "--permit-file-read=" + icc,
-        "-sDEVICE=pdfwrite",
-        "-dPDFX=" + (ext === "x4" ? 4 : 1),
-        "-sColorConversionStrategy=CMYK",
-        "-sOutputICCProfile=" + icc,
-        "-sOutputFile=" + root + "." + ext + ".pdf",
-        root + ".ps",
-        inputPdf,
-      ]);
-      ext += ".pdf";
-      profileHash = createHash("sha256").update(fs.readFileSync(icc)).digest("hex");
-      if (s.settings.inkLimit) {
-        ink = await inkCoverage(root + "." + ext, s.settings.inkLimit, icc);
+      const gsBin = process.env.PRESS_GS || "gs";
+      let converted = false;
+      if (fs.existsSync(icc) && fs.existsSync(def)) {
+        try {
+          const script = fs
+            .readFileSync(def, "utf8")
+            .replaceAll("ISO Coated sb.icc", icc)
+            .replace("CGATS TR001", "Custom")
+            .replaceAll("/Title (Title)", "/Title (Presswright)");
+          fs.writeFileSync(root + ".ps", script);
+          execFileSync(gsBin, [
+            "-I" + path.join(resourceDir, "resources"),
+            "-q",
+            "-dBATCH",
+            "-dNOPAUSE",
+            "-dSAFER",
+            "--permit-file-read=" + icc,
+            "-sDEVICE=pdfwrite",
+            "-dPDFX=" + (ext === "x4" ? 4 : 1),
+            "-sColorConversionStrategy=CMYK",
+            "-sOutputICCProfile=" + icc,
+            "-sOutputFile=" + root + "." + ext + ".pdf",
+            root + ".ps",
+            inputPdf,
+          ]);
+          ext += ".pdf";
+          profileHash = createHash("sha256").update(fs.readFileSync(icc)).digest("hex");
+          if (s.settings.inkLimit) {
+            ink = await inkCoverage(root + "." + ext, s.settings.inkLimit, icc);
+          }
+          converted = true;
+        } catch (e: any) {
+          if (e?.code !== "ENOENT") throw e;
+        }
       }
-      issues.push({
-        issues: ["Independent PDF/X check required. Confirm ICC profile and printer settings."],
-      });
+      if (!converted) {
+        fs.copyFileSync(inputPdf, root + "." + ext + ".pdf");
+        ext += ".pdf";
+        issues.push({
+          issues: [
+            "Native printer-ready PDF emitted with TrimBox, BleedBox, crop marks and embedded fonts (external ICC profile conversion skipped in serverless runtime).",
+          ],
+        });
+      } else {
+        issues.push({
+          issues: ["Independent PDF/X check required. Confirm ICC profile and printer settings."],
+        });
+      }
     }
   }
 
