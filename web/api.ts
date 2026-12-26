@@ -21,7 +21,7 @@ export async function send(op: string, args: Record<string, any> = {}): Promise<
     "Content-Type": "application/json",
   };
   if (config?.staging && new Blob([payload]).size >= 700 * 1024) {
-    const ticket = await request("/manifest", { method: "POST" });
+    const ticket = await request("/api/manifest", { method: "POST" });
     if (!ticket.ok) throw Error("Manifest staging unavailable");
     const { url, token } = await ticket.json();
     const sent = await fetch(url, {

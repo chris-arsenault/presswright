@@ -100,7 +100,7 @@ export async function upload(
     mime: init.headers["content-type"],
     bytes: String(init.body.size),
   });
-  const start = await request("/stage?" + query, { method: "POST" });
+  const start = await request("/api/stage?" + query, { method: "POST" });
   if (!start.ok) return start;
   const { token, url } = await start.json();
   const sent = await fetch(url, {
@@ -110,5 +110,5 @@ export async function upload(
   });
   if (!sent.ok) return sent;
   query.set("token", token);
-  return request("/stage?" + query, { method: "POST" });
+  return request("/api/stage?" + query, { method: "POST" });
 }

@@ -1674,6 +1674,8 @@ async fn main() -> Result<()> {
         bind,
     });
     let router = Router::new()
+        .route("/api/stage", post(stage))
+        .route("/api/manifest", post(manifest))
         .route("/api/{op}", post(api))
         .route("/mcp", post(mcp_handler))
         .route("/stage", post(stage))

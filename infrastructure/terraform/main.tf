@@ -146,9 +146,9 @@ module "api" {
       reserved_concurrent_executions = 5
       routes = [
         {
-          priority      = 567
-          key_priority  = 566
-          paths         = ["/*"]
+          priority      = 562
+          key_priority  = 560
+          paths         = ["/api/*", "/media/*", "/proofs/*"]
           authenticated = true
           jwt_claims = [
             { name = "client_id", values = [local.web_client_id] },
