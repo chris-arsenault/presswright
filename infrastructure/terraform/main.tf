@@ -42,6 +42,20 @@ data "aws_ssm_parameter" "db_database" {
   name = "/ahara/db/presswright/database"
 }
 
+# ── Shared Yarnomancy data layer (same RDS instance + shared S3 art bucket) ─
+
+data "aws_ssm_parameter" "yarn_db_username" {
+  name = "/ahara/db/yarnomancy/username"
+}
+
+data "aws_ssm_parameter" "yarn_db_password" {
+  name = "/ahara/db/yarnomancy/password"
+}
+
+data "aws_ssm_parameter" "yarn_db_database" {
+  name = "/ahara/db/yarnomancy/database"
+}
+
 # ── Shared Ahara MCP auth endpoints (published by ahara-auth) ───────────────
 
 data "aws_ssm_parameter" "agent_issuer" {
@@ -72,6 +86,15 @@ locals {
     DB_NAME     = nonsensitive(data.aws_ssm_parameter.db_database.value)
     DB_USERNAME = nonsensitive(data.aws_ssm_parameter.db_username.value)
     DB_PASSWORD = nonsensitive(data.aws_ssm_parameter.db_password.value)
+  }
+
+  yarn_art_bucket = "yarnomancy-art-${data.aws_caller_identity.current.account_id}"
+
+  yarn_data_env = {
+    YARN_DB_NAME      = nonsensitive(data.aws_ssm_parameter.yarn_db_database.value)
+    YARN_DB_USERNAME  = nonsensitive(data.aws_ssm_parameter.yarn_db_username.value)
+    YARN_DB_PASSWORD  = nonsensitive(data.aws_ssm_parameter.yarn_db_password.value)
+    YARN_ASSET_BUCKET = local.yarn_art_bucket
   }
 
   web_client_id = nonsensitive(data.aws_ssm_parameter.web_client_id.value)
@@ -125,17 +148,21 @@ module "api" {
       },
       {
         Effect   = "Allow"
+        Action   = ["s3:GetObject"]
+        Resource = ["arn:aws:s3:::${local.yarn_art_bucket}/*"]
+      },
+      {
+        Effect   = "Allow"
         Action   = ["lambda:InvokeFunction"]
         Resource = ["arn:aws:lambda:us-east-1:${data.aws_caller_identity.current.account_id}:function:${local.worker_name}"]
       },
     ]
   })]
 
-  environment = merge(local.api_db_env, {
+  environment = merge(local.api_db_env, local.yarn_data_env, {
     ASSET_BUCKET    = aws_s3_bucket.assets.id
     APP_BASE_URL    = local.runtime_config.appBaseUrl
     WORKER_FUNCTION = local.worker_name
-    YARN_API        = "https://api.yarnomancy.ahara.io/api"
   })
 
   lambdas = {
@@ -187,7 +214,7 @@ module "worker" {
   ephemeral_storage              = 4096
   reserved_concurrent_executions = 4
 
-  environment = merge(local.api_db_env, {
+  environment = merge(local.api_db_env, local.yarn_data_env, {
     ASSET_BUCKET = aws_s3_bucket.assets.id
   })
 }

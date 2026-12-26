@@ -1,15 +1,16 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   AlertTriangle,
   ArrowUpRight,
   Check,
   Eye,
   FileUp,
+  Lock,
   RefreshCw,
   Trash2,
   X,
 } from "lucide-react";
-import { send } from "../api";
+import { api, send } from "../api";
 import { useStudio } from "../store";
 import { MediaImg } from "./ArtDeck";
 import { Segmented } from "./Scrubber";
@@ -58,10 +59,14 @@ export function SyncDrawer() {
   const [pullPreview, setPullPreview] = useState<{
     action: "pull" | "rebind";
     edition?: string;
+    editionLabel?: string;
     result: any;
   } | null>(null);
   const [pkgPreview, setPkgPreview] = useState<{ pkg: any; result: any } | null>(null);
-  const [rebindEdition, setRebindEdition] = useState("");
+  const [yarnCatalog, setYarnCatalog] = useState<{ connected: boolean; manuscripts: any[] }>({
+    connected: false,
+    manuscripts: [],
+  });
   const [reqKind, setReqKind] = useState<"note" | "artwork" | "sequence">("note");
   const [reqBody, setReqBody] = useState("");
   const [copyfitPreview, setCopyfitPreview] = useState<{
@@ -70,7 +75,60 @@ export function SyncDrawer() {
     affected?: string[];
   } | null>(null);
 
+  useEffect(() => {
+    if (!syncOpen) return;
+    let active = true;
+    api("list_yarnomancy_editions")
+      .then((res) => {
+        if (active) {
+          setYarnCatalog({
+            connected: Boolean(res?.connected),
+            manuscripts: res?.manuscripts || [],
+          });
+        }
+      })
+      .catch(() => {
+        if (active) setYarnCatalog({ connected: false, manuscripts: [] });
+      });
+    return () => {
+      active = false;
+    };
+  }, [syncOpen, book?.sha]);
+
   if (!syncOpen || !book || !draft) return null;
+
+  const currentManuscript = yarnCatalog.manuscripts.find(
+    (m) =>
+      (book.manuscript && m.manuscript === book.manuscript) ||
+      (m.editions || []).some((ed: any) => ed.id === book.edition),
+  );
+  const currentEditionInfo = (currentManuscript?.editions || []).find(
+    (ed: any) => ed.id === book.edition,
+  );
+  const switchableEditions: Array<{ id: string; label: string; frozen: boolean; head: number }> =
+    currentManuscript
+      ? (currentManuscript.editions || [])
+          .filter((ed: any) => ed.id !== book.edition)
+          .map((ed: any) => ({
+            id: ed.id,
+            label: ed.name || (ed.frozen ? "Frozen" : "Working"),
+            frozen: Boolean(ed.frozen),
+            head: Number(ed.head || 0),
+          }))
+      : yarnCatalog.manuscripts.flatMap((m) =>
+          (m.editions || [])
+            .filter((ed: any) => ed.id !== book.edition)
+            .map((ed: any) => ({
+              id: ed.id,
+              label: `${m.title} · ${ed.name || (ed.frozen ? "Frozen" : "Working")}`,
+              frozen: Boolean(ed.frozen),
+              head: Number(ed.head || 0),
+            })),
+        );
+  const hasUpstreamUpdates =
+    currentEditionInfo != null &&
+    typeof book.head === "number" &&
+    Number(currentEditionInfo.head || 0) > Number(book.head);
 
   const reconciliation: any[] = (draft.reconciliation || []).filter((r: any) => !r.resolved);
   const proposals = Object.entries(draft.proposals || {}) as Array<[string, any]>;
@@ -123,8 +181,7 @@ export function SyncDrawer() {
     }
   }
 
-  async function previewRebindWorkingEdition() {
-    const edition = rebindEdition.trim();
+  async function previewRebindTo(edition: string, editionLabel: string) {
     if (!edition) return;
     setBusy(true);
     try {
@@ -136,7 +193,7 @@ export function SyncDrawer() {
         edition,
         preview: true,
       });
-      setPullPreview({ action: "rebind", edition, result: res });
+      setPullPreview({ action: "rebind", edition, editionLabel, result: res });
     } catch (err: any) {
       setToast(err.message || String(err));
     } finally {
@@ -159,10 +216,9 @@ export function SyncDrawer() {
       });
       const isRebind = pullPreview.action === "rebind";
       setPullPreview(null);
-      if (isRebind) setRebindEdition("");
       await reloadAll(
         isRebind
-          ? "Rebound publication to working Yarnomancy edition"
+          ? `Switched publication to ${pullPreview.editionLabel || "selected Yarnomancy edition"}`
           : "Synced latest Yarnomancy snapshot",
       );
     } catch (err: any) {
@@ -340,14 +396,36 @@ export function SyncDrawer() {
           <div>
             <strong>Source Sync &amp; Editorial Authority</strong>
             <small style={{ display: "block" }}>
-              Source SHA: {String(book.sha || "").slice(0, 12)}
-              {book.edition ? ` · Yarnomancy edition ${book.edition}` : " · Local package"}
-              {book.frozen ? " (Frozen)" : ""}
+              {currentManuscript
+                ? `${currentManuscript.title} · ${currentEditionInfo?.name || book.editionName || (book.frozen ? "Frozen" : "Working")} (r${book.head ?? 0})`
+                : book.edition
+                  ? `Yarnomancy · ${book.editionName || book.title}${book.frozen ? " (Frozen)" : ""}`
+                  : "Local package"}
+              {" · "}
+              {String(book.sha || "").slice(0, 10)}
+              {hasUpstreamUpdates && (
+                <span className="pill-amber" style={{ marginLeft: 6 }}>
+                  Yarnomancy at r{currentEditionInfo.head}
+                </span>
+              )}
             </small>
           </div>
-          <button className="ghost-sm" onClick={() => setSyncOpen(false)}>
-            <X />
-          </button>
+          <div className="row">
+            {book.edition && (
+              <a
+                className="ghost-sm"
+                href="https://yarnomancy.ahara.io"
+                target="_blank"
+                rel="noopener noreferrer"
+                title="Open Yarnomancy"
+              >
+                Yarnomancy <ArrowUpRight />
+              </a>
+            )}
+            <button className="ghost-sm" onClick={() => setSyncOpen(false)}>
+              <X />
+            </button>
+          </div>
         </div>
 
         {/* 1. Pull / Refresh */}
@@ -356,7 +434,10 @@ export function SyncDrawer() {
           <div className="row wrap-chips">
             {book.edition && (
               <button className="primary" disabled={busy} onClick={previewYarnPull}>
-                <RefreshCw /> Preview Yarnomancy Pull
+                <RefreshCw />{" "}
+                {hasUpstreamUpdates
+                  ? `Preview Pull (r${book.head} → r${currentEditionInfo.head})`
+                  : "Preview Yarnomancy Pull"}
               </button>
             )}
             <label className="outline upload-chip">
@@ -365,21 +446,24 @@ export function SyncDrawer() {
             </label>
           </div>
 
-          {book.edition && (
-            <div className="row" style={{ marginTop: 6 }}>
-              <input
-                className="inline-input"
-                placeholder="Rebind to working Yarnomancy edition ID…"
-                value={rebindEdition}
-                onChange={(e) => setRebindEdition(e.target.value)}
-              />
-              <button
-                className="outline"
-                disabled={busy || !rebindEdition.trim()}
-                onClick={previewRebindWorkingEdition}
-              >
-                Preview Rebind
-              </button>
+          {switchableEditions.length > 0 && (
+            <div style={{ marginTop: 8 }}>
+              <small style={{ display: "block", marginBottom: 4 }}>
+                Switch Yarnomancy edition
+              </small>
+              <div className="row wrap-chips">
+                {switchableEditions.map((ed) => (
+                  <button
+                    key={ed.id}
+                    className="outline"
+                    disabled={busy}
+                    onClick={() => previewRebindTo(ed.id, ed.label)}
+                  >
+                    {ed.frozen && <Lock />}
+                    {ed.label} · r{ed.head}
+                  </button>
+                ))}
+              </div>
             </div>
           )}
 
@@ -388,7 +472,7 @@ export function SyncDrawer() {
               <PreviewSummary
                 title={
                   pullPreview.action === "rebind"
-                    ? `Rebind preview (${pullPreview.edition})`
+                    ? `Switch to ${pullPreview.editionLabel || pullPreview.edition}`
                     : "Pull preview"
                 }
                 result={pullPreview.result}

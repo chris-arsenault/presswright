@@ -16,6 +16,9 @@ fn prop(name: &str) -> V {
         }
         "page" => json!({"type": "integer", "minimum": 0, "description": "Zero-based page index"}),
         "preview" => json!({"type": "boolean", "description": "Preview without committing"}),
+        "openExisting" => {
+            json!({"type": "boolean", "description": "Reuse an existing Presswright publication linked to this Yarnomancy edition"})
+        }
         "isolated" => {
             json!({"type": "boolean", "description": "Render only the target work isolated from neighbors"})
         }
@@ -82,10 +85,16 @@ pub fn catalog() -> V {
             &["publication"]
         ),
         tool(
+            "list_yarnomancy_editions",
+            "List manuscripts and editions directly from Yarnomancy's shared data layer, including linked Presswright publications and update status.",
+            &[],
+            &[]
+        ),
+        tool(
             "create_publication",
             "Create a new edition from a versioned manuscript package or configured Yarnomancy edition.",
             &[],
-            &["package", "edition"]
+            &["package", "edition", "openExisting"]
         ),
         tool(
             "read_edition",

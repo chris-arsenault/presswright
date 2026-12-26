@@ -1,6 +1,7 @@
 use crate::{Res, key};
 use serde_json::{Value as V, json};
 use sha2::{Digest, Sha256};
+use sqlx::{PgPool, Row, types::Json as SqlJson};
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::time::Duration;
@@ -124,6 +125,324 @@ pub async fn fetch_asset(asset: &str, bearer: Option<&str>) -> Result<(String, V
     }
     let bytes = resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
     Ok((mime, bytes))
+}
+
+pub async fn list_editions_db(yarn: &PgPool, pw: &PgPool) -> Res {
+    let rows = sqlx::query(
+        "SELECT e.id, e.product, e.name, e.frozen, e.head, \
+                p.title, p.world, w.title AS world_title, \
+                (SELECT count(*)::bigint FROM placement pl \
+                 JOIN document d ON d.edition = e.id AND d.id = pl.page \
+                 WHERE pl.edition = e.id AND NOT d.removed \
+                   AND pl.mode <> 'unplaced' \
+                   AND d.kind NOT IN ('Arc', 'Thread', 'Event', 'Experience', 'Gameplay')) AS works, \
+                (SELECT d.cover FROM placement pl \
+                 JOIN document d ON d.edition = e.id AND d.id = pl.page \
+                 WHERE pl.edition = e.id AND NOT d.removed \
+                   AND pl.mode <> 'unplaced' \
+                   AND d.cover IS NOT NULL AND d.cover <> '' \
+                 ORDER BY pl.ordinal LIMIT 1) AS cover \
+         FROM edition e \
+         JOIN product p ON e.product = p.id \
+         JOIN world w ON p.world = w.id \
+         WHERE NOT p.removed \
+         ORDER BY w.title, p.title, e.frozen, e.name",
+    )
+    .fetch_all(yarn)
+    .await
+    .map_err(|e| format!("Failed reading Yarnomancy catalog: {e}"))?;
+
+    let linked_rows = sqlx::query(
+        "SELECT p.id, p.title, p.head, b.manuscript->>'edition', \
+                CASE WHEN (b.manuscript->>'head') ~ '^[0-9]+$' \
+                     THEN (b.manuscript->>'head')::bigint END \
+         FROM pw_publications p \
+         JOIN pw_sources b ON (b.publication, b.stamp) = (p.id, p.stamp) \
+         WHERE p.state IS NOT NULL AND b.manuscript->>'edition' IS NOT NULL \
+         ORDER BY p.created_at DESC",
+    )
+    .fetch_all(pw)
+    .await
+    .map_err(|e| format!("Failed reading Presswright links: {e}"))?;
+
+    let mut linked: HashMap<String, (String, String, i64, Option<i64>)> = HashMap::new();
+    for r in linked_rows {
+        let ed: String = r.get(3);
+        linked
+            .entry(ed)
+            .or_insert_with(|| (r.get(0), r.get(1), r.get(2), r.get(4)));
+    }
+
+    let mut order: Vec<String> = Vec::new();
+    let mut by_product: HashMap<String, V> = HashMap::new();
+    for r in rows {
+        let ed_id: String = r.get(0);
+        let product: String = r.get(1);
+        let ed_name: String = r.get(2);
+        let frozen: bool = r.get(3);
+        let head: i64 = r.get(4);
+        let title: String = r.get(5);
+        let world: String = r.get(6);
+        let world_title: String = r.get(7);
+        let works: i64 = r.get(8);
+        let cover: Option<String> = r.get(9);
+        let link = linked.get(&ed_id);
+        let synced_head = link.and_then(|x| x.3);
+        let entry = by_product.entry(product.clone()).or_insert_with(|| {
+            order.push(product.clone());
+            json!({
+                "manuscript": product,
+                "title": title,
+                "world": world,
+                "worldTitle": world_title,
+                "cover": cover,
+                "editions": []
+            })
+        });
+        if entry["cover"].is_null()
+            && let Some(c) = &cover
+        {
+            entry["cover"] = json!(c);
+        }
+        entry["editions"].as_array_mut().unwrap().push(json!({
+            "id": ed_id,
+            "name": ed_name,
+            "frozen": frozen,
+            "head": head,
+            "works": works,
+            "cover": cover,
+            "publication": link.map(|x| &x.0),
+            "publicationTitle": link.map(|x| &x.1),
+            "publicationRev": link.map(|x| x.2),
+            "syncedHead": synced_head,
+            "hasUpdates": synced_head.is_some_and(|sh| head > sh)
+        }));
+    }
+
+    let manuscripts: Vec<V> = order
+        .into_iter()
+        .filter_map(|k| by_product.remove(&k))
+        .collect();
+    Ok(json!({ "connected": true, "manuscripts": manuscripts }))
+}
+
+pub async fn pull_db(yarn: &PgPool, edition_id: &str) -> Res {
+    let ed_row = sqlx::query(
+        "SELECT e.id, e.product, e.name, e.frozen, e.head, p.title, p.world, e.pinned \
+         FROM edition e \
+         JOIN product p ON e.product = p.id \
+         WHERE e.id = $1 OR (e.product = $1 AND NOT e.frozen) \
+         ORDER BY (e.id = $1) DESC \
+         LIMIT 1",
+    )
+    .bind(edition_id)
+    .fetch_optional(yarn)
+    .await
+    .map_err(|e| format!("Failed reading Yarnomancy edition: {e}"))?
+    .ok_or_else(|| format!("Unknown Yarnomancy edition {edition_id}"))?;
+
+    let eid: String = ed_row.get(0);
+    let product: String = ed_row.get(1);
+    let ed_name: String = ed_row.get(2);
+    let frozen: bool = ed_row.get(3);
+    let head: i64 = ed_row.get(4);
+    let title: String = ed_row.get(5);
+    let world: String = ed_row.get(6);
+    let pinned: Option<SqlJson<V>> = ed_row.get(7);
+
+    let order_rows: Vec<SqlJson<V>> = sqlx::query_scalar(
+        "SELECT jsonb_build_object(\
+           'id', id, 'page', page, 'parent', coalesce(parent, ''), \
+           'stage', coalesce(stage, ''), 'mode', mode, 'guard', guard, 'game', game\
+         ) FROM placement WHERE edition = $1 ORDER BY ordinal",
+    )
+    .bind(&eid)
+    .fetch_all(yarn)
+    .await
+    .map_err(|e| format!("Failed reading Yarnomancy placements: {e}"))?;
+    let order: Vec<V> = order_rows.into_iter().map(|x| x.0).collect();
+
+    let page_rows: Vec<SqlJson<V>> = sqlx::query_scalar(
+        "SELECT (to_jsonb(d) - 'key' - 'edition') || jsonb_build_object(\
+           'cover', coalesce(d.cover, ''), \
+           'links', coalesce((\
+             SELECT jsonb_agg(to_jsonb(l) - 'document' ORDER BY verb, target) \
+             FROM document_link l WHERE l.document = d.key\
+           ), '[]'::jsonb)\
+         ) FROM document d WHERE d.edition = $1 ORDER BY d.title, d.id",
+    )
+    .bind(&eid)
+    .fetch_all(yarn)
+    .await
+    .map_err(|e| format!("Failed reading Yarnomancy pages: {e}"))?;
+    let pages: Vec<V> = page_rows.into_iter().map(|x| x.0).collect();
+
+    let library: V = if frozen && let Some(p) = pinned {
+        p.0
+    } else {
+        let scopes = vec![
+            "*".to_string(),
+            format!("world={world}"),
+            format!("product={product}"),
+        ];
+        let lib_rows: Vec<SqlJson<V>> = sqlx::query_scalar(
+            "SELECT (to_jsonb(d) - 'key' - 'edition') || jsonb_build_object(\
+               'cover', coalesce(d.cover, ''), \
+               'links', coalesce((\
+                 SELECT jsonb_agg(to_jsonb(l) - 'document' ORDER BY verb, target) \
+                 FROM document_link l WHERE l.document = d.key\
+               ), '[]'::jsonb)\
+             ) FROM document d \
+             WHERE d.edition IS NULL AND NOT d.removed AND d.scopes && $1 \
+             ORDER BY d.title, d.id",
+        )
+        .bind(&scopes)
+        .fetch_all(yarn)
+        .await
+        .map_err(|e| format!("Failed reading Yarnomancy library: {e}"))?;
+        json!(lib_rows.into_iter().map(|x| x.0).collect::<Vec<_>>())
+    };
+
+    package(&json!({
+        "edition": {
+            "id": eid,
+            "product": product,
+            "name": ed_name,
+            "head": head,
+            "title": title,
+            "frozen": frozen
+        },
+        "book": {
+            "order": order,
+            "pages": pages,
+            "library": library
+        }
+    }))
+}
+
+pub async fn push_db(yarn: &PgPool, edition_id: &str, source: &str, proposal: &V) -> Res {
+    let mut b = pull_db(yarn, edition_id).await?;
+    let doc_id = key(proposal, "id")?;
+    let target_part_id = key(&proposal["part"], "id")?;
+    let new_body = key(proposal, "body")?;
+    if b["sha"].as_str() != Some(source) {
+        let current = b["docs"][doc_id]["parts"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if current.iter().any(|x| {
+            x["id"] == target_part_id
+                && x["page_id"] == proposal["part"]["page_id"]
+                && x["body"] == new_body
+        }) {
+            return Ok(b);
+        }
+        return Err("Source changed. Pull and compare before retrying".into());
+    }
+    if b["frozen"] == true {
+        return Err("Refresh or select a working edition first".into());
+    }
+    let part = b["docs"][doc_id]["parts"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|x| x["id"] == target_part_id))
+        .ok_or("Unknown passage")?;
+    if part != &proposal["part"] {
+        return Err("Passage or binding changed".into());
+    }
+    let page_id = key(part, "page_id")?;
+    let expected_head = b["head"].as_i64().ok_or("Missing edition head")?;
+    let real_edition = key(&b, "edition")?.to_string();
+
+    let mut tx = yarn
+        .begin()
+        .await
+        .map_err(|e| format!("Yarnomancy transaction failed: {e}"))?;
+    let ed_row = sqlx::query("SELECT frozen, head FROM edition WHERE id = $1 FOR UPDATE")
+        .bind(&real_edition)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| format!("Failed locking Yarnomancy edition: {e}"))?
+        .ok_or("Unknown Yarnomancy edition")?;
+    if ed_row.get::<bool, _>(0) {
+        return Err("Refresh or select a working edition first".into());
+    }
+    let current_head: i64 = ed_row.get(1);
+    if current_head != expected_head {
+        return Err("Source changed. Pull and compare before retrying".into());
+    }
+    let doc_row = sqlx::query(
+        "SELECT key, version, parts FROM document WHERE edition = $1 AND id = $2 FOR UPDATE",
+    )
+    .bind(&real_edition)
+    .bind(page_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| format!("Failed locking Yarnomancy page: {e}"))?
+    .ok_or("Unknown Yarnomancy page")?;
+    let doc_key: i64 = doc_row.get(0);
+    let doc_ver: i64 = doc_row.get(1);
+    if doc_ver > expected_head {
+        return Err("Source changed. Pull and compare before retrying".into());
+    }
+    let mut parts_val: V = doc_row.get::<SqlJson<V>, _>(2).0;
+    let slot = parts_val
+        .as_array_mut()
+        .and_then(|arr| arr.iter_mut().find(|x| x["id"] == target_part_id))
+        .ok_or("Unknown passage")?;
+    if slot["body"] != part["body"] {
+        return Err("Passage or binding changed".into());
+    }
+    slot["body"] = json!(new_body);
+    let rev: i64 = sqlx::query_scalar("SELECT nextval('edit_token')")
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| format!("Failed advancing Yarnomancy edit token: {e}"))?;
+    sqlx::query("UPDATE document SET version = $1, parts = $2 WHERE key = $3")
+        .bind(rev)
+        .bind(SqlJson(&parts_val))
+        .bind(doc_key)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| format!("Failed updating Yarnomancy passage: {e}"))?;
+    sqlx::query("UPDATE edition SET head = $1 WHERE id = $2")
+        .bind(rev)
+        .bind(&real_edition)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| format!("Failed advancing Yarnomancy edition head: {e}"))?;
+    tx.commit()
+        .await
+        .map_err(|e| format!("Failed committing Yarnomancy update: {e}"))?;
+
+    b = pull_db(yarn, &real_edition).await?;
+    Ok(b)
+}
+
+pub async fn read_asset_db(
+    yarn: &PgPool,
+    asset_id: &str,
+) -> Result<Option<(String, Option<Vec<u8>>, String)>, String> {
+    let row = sqlx::query("SELECT mime, bytes, coalesce(key, id) FROM asset WHERE id = $1")
+        .bind(asset_id)
+        .fetch_optional(yarn)
+        .await
+        .map_err(|e| format!("Failed reading Yarnomancy asset: {e}"))?;
+    Ok(row.map(|r| (r.get(0), r.get(1), r.get(2))))
+}
+
+pub async fn list_shared_assets_db(
+    yarn: &PgPool,
+    ids: &[String],
+) -> Result<Vec<(String, String)>, String> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let rows = sqlx::query("SELECT id, mime FROM asset WHERE id = ANY($1) ORDER BY id")
+        .bind(ids)
+        .fetch_all(yarn)
+        .await
+        .map_err(|e| format!("Failed listing Yarnomancy assets: {e}"))?;
+    Ok(rows.into_iter().map(|r| (r.get(0), r.get(1))).collect())
 }
 
 pub async fn pull(edition: &str, bearer: Option<&str>) -> Res {
@@ -271,17 +590,17 @@ fn project_page_parts(page: &V) -> (Vec<V>, Vec<V>, Vec<V>, Vec<String>) {
             } else {
                 slots.push(slot);
             }
-        } else if matches!(
+        } else if !matches!(
             pkind,
-            "paragraph"
-                | "heading"
-                | "line"
-                | "action"
-                | "briefing"
-                | "objective"
-                | "aftermath"
-                | "outcome"
-                | "transition"
+            "annotation"
+                | "image"
+                | "panel"
+                | "note"
+                | "beat"
+                | "requirement"
+                | "unit"
+                | "screen"
+                | "slot"
         ) && part["body"].as_str().is_some_and(|b| !b.is_empty())
         {
             let mut part_obj = json!({
@@ -318,11 +637,16 @@ fn project_place(
     pages: &HashMap<&str, &V>,
     places: &HashMap<&str, &V>,
 ) -> Option<(String, V)> {
+    if place["mode"].as_str() == Some("unplaced") {
+        return None;
+    }
     let oid = place["id"].as_str()?;
     let page_id = place["page"].as_str()?;
     let page = *pages.get(page_id)?;
     let kind = page["kind"].as_str().unwrap_or("");
-    if page["removed"] == true || matches!(kind, "Arc" | "Thread" | "Event" | "Experience") {
+    if page["removed"] == true
+        || matches!(kind, "Arc" | "Thread" | "Event" | "Experience" | "Gameplay")
+    {
         return None;
     }
     let (parts, notes, slots, art) = project_page_parts(page);
@@ -463,7 +787,7 @@ pub fn package(response: &V) -> Res {
         .map_err(|err| err.to_string())?;
     let stamp = hex(&Sha256::digest(&stamp_input));
     let (orders, volumes) = resolve_volumes(book, e, &docs_val, &ordered_ids);
-    Ok(json!({
+    let mut pkg = json!({
         "edition": e["id"],
         "head": e["head"],
         "title": e["title"],
@@ -472,7 +796,14 @@ pub fn package(response: &V) -> Res {
         "docs": docs_val,
         "orders": orders,
         "volumes": volumes
-    }))
+    });
+    if non_empty(&e["product"]) {
+        pkg["manuscript"] = e["product"].clone();
+    }
+    if non_empty(&e["name"]) {
+        pkg["editionName"] = e["name"].clone();
+    }
+    Ok(pkg)
 }
 
 fn non_empty(v: &V) -> bool {

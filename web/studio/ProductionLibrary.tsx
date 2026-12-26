@@ -13,7 +13,7 @@ import {
   RefreshCw,
   ShieldCheck,
 } from "lucide-react";
-import { api, downloadFile, send } from "../api";
+import { api, downloadFile, send, yarnMediaUrl } from "../api";
 import { useStudio } from "../store";
 import { MediaImg } from "./ArtDeck";
 import { Scrubber, Segmented } from "./Scrubber";
@@ -541,35 +541,58 @@ export function ProductionView() {
 
 export function LibraryView() {
   const [items, setItems] = useState<any[]>([]);
+  const [yarn, setYarn] = useState<{ connected: boolean; manuscripts: any[] }>({
+    connected: false,
+    manuscripts: [],
+  });
+  const [query, setQuery] = useState("");
   const [ready, setReady] = useState(false);
-  const [edition, setEdition] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [busyId, setBusyId] = useState("");
   const [error, setError] = useState("");
 
   useEffect(() => {
-    const load = () =>
-      api("studio")
-        .then((r) => {
-          setItems(r.publications || []);
+    const load = () => {
+      Promise.all([
+        api("studio"),
+        api("list_yarnomancy_editions").catch(() => ({ connected: false, manuscripts: [] })),
+      ])
+        .then(([pubRes, yarnRes]) => {
+          setItems(pubRes.publications || []);
+          setYarn({
+            connected: Boolean(yarnRes?.connected),
+            manuscripts: yarnRes?.manuscripts || [],
+          });
           setReady(true);
         })
         .catch((e) => setError(e.message));
+    };
     load();
     const t = setInterval(load, 10000);
     return () => clearInterval(t);
   }, []);
 
-  async function create(payload: any) {
-    setBusy(true);
+  async function create(payload: any, key = "pkg") {
+    setBusyId(key);
     setError("");
     try {
       const r = await api("create_publication", payload);
-      location.assign("?publication=" + r.publication);
+      location.assign("?publication=" + encodeURIComponent(r.publication));
     } catch (e: any) {
       setError(e.message);
-      setBusy(false);
+      setBusyId("");
     }
   }
+
+  const busy = Boolean(busyId);
+  const q = query.trim().toLowerCase();
+  const filteredManuscripts = yarn.manuscripts.filter((m) => {
+    if (!q) return true;
+    return (
+      String(m.title || "").toLowerCase().includes(q) ||
+      String(m.worldTitle || "").toLowerCase().includes(q) ||
+      (m.editions || []).some((ed: any) => String(ed.name || "").toLowerCase().includes(q))
+    );
+  });
 
   return (
     <div className="library">
@@ -578,6 +601,14 @@ export function LibraryView() {
           <Feather />
           Presswright
         </div>
+        <a
+          className="ghost-sm"
+          href="https://yarnomancy.ahara.io"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          Yarnomancy ↗
+        </a>
       </header>
       <div className="shelf">
         <small>Publishing studio</small>
@@ -599,30 +630,105 @@ export function LibraryView() {
           <div className="blank">
             <Layers />
             <h3>No publications yet</h3>
-            <p>Connect a Yarnomancy edition, open a manuscript package, or call create_publication over MCP.</p>
+            <p>
+              {yarn.connected
+                ? "Pick a manuscript edition from Yarnomancy below to begin typesetting."
+                : "Open a manuscript package or connect Yarnomancy to begin typesetting."}
+            </p>
           </div>
         )}
-        <section>
-          <h3>New publication</h3>
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              create({ edition });
-            }}
-          >
-            <input
-              required
-              placeholder="Yarnomancy edition ID"
-              value={edition}
-              onChange={(e) => setEdition(e.target.value)}
-            />
-            <button className="primary" disabled={busy}>
-              Connect Yarnomancy edition
-            </button>
-          </form>
-          <label className="upload">
+
+        <section className="yarn-section">
+          <div className="yarn-section-head">
+            <div>
+              <small>Shared data layer</small>
+              <h3>From Yarnomancy</h3>
+            </div>
+            {yarn.manuscripts.length > 3 && (
+              <input
+                className="inline-input yarn-filter"
+                placeholder="Filter by title or world…"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+              />
+            )}
+          </div>
+
+          {yarn.connected && filteredManuscripts.length > 0 ? (
+            <div className="yarn-grid">
+              {filteredManuscripts.map((m) => (
+                <div key={m.manuscript} className="yarn-card">
+                  <div className="yarn-card-head">
+                    <div className="yarn-cover">
+                      {m.cover ? (
+                        <MediaImg src={yarnMediaUrl(m.cover)} />
+                      ) : (
+                        <BookOpen />
+                      )}
+                    </div>
+                    <div className="yarn-meta">
+                      <small>{m.worldTitle}</small>
+                      <strong>{m.title}</strong>
+                    </div>
+                  </div>
+                  <div className="yarn-editions">
+                    {(m.editions || []).map((ed: any) => {
+                      const isLinked = Boolean(ed.publication);
+                      const isBusy = busyId === ed.id;
+                      return (
+                        <button
+                          key={ed.id}
+                          className={isLinked ? "yarn-ed-btn linked" : "yarn-ed-btn"}
+                          disabled={busy}
+                          onClick={() => {
+                            if (isLinked) {
+                              location.assign("?publication=" + encodeURIComponent(ed.publication));
+                            } else {
+                              create({ edition: ed.id, openExisting: true }, ed.id);
+                            }
+                          }}
+                        >
+                          <span className="yarn-ed-name">
+                            {ed.frozen && <Lock />}
+                            {ed.name || (ed.frozen ? "Frozen" : "Working")}
+                            <small>
+                              r{ed.head} · {ed.works} {ed.works === 1 ? "work" : "works"}
+                            </small>
+                          </span>
+                          <span className="yarn-ed-cta">
+                            {isBusy ? (
+                              "Opening…"
+                            ) : isLinked ? (
+                              <>
+                                {ed.hasUpdates && <span className="yarn-dot" title="Updates available in Yarnomancy" />}
+                                Open <ChevronRight />
+                              </>
+                            ) : (
+                              <>
+                                Typeset <ChevronRight />
+                              </>
+                            )}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : ready ? (
+            <p className="muted-note">
+              {yarn.connected
+                ? q
+                  ? "No Yarnomancy manuscripts match that filter."
+                  : "No manuscripts in Yarnomancy yet."
+                : "Yarnomancy data layer is not attached in this local environment."}
+            </p>
+          ) : null}
+
+          <label className="upload" style={{ marginTop: 12 }}>
             <FileText />
-            Open manuscript package (.json)
+            Import manuscript package (.json)
             <input
               hidden
               type="file"
@@ -633,7 +739,7 @@ export function LibraryView() {
                 e.target.value = "";
                 if (!f) return;
                 try {
-                  await create({ package: JSON.parse(await f.text()) });
+                  await create({ package: JSON.parse(await f.text()) }, "pkg");
                 } catch {
                   setError("Select a valid JSON package");
                 }

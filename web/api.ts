@@ -14,6 +14,10 @@ export function mediaUrl(asset: string, variant: "proxy" | "art" | "font" = "pro
   return `/media/${pub}/${variant}/${encodeURIComponent(asset)}`;
 }
 
+export function yarnMediaUrl(asset: string): string {
+  return `/media/yarn/${encodeURIComponent(asset)}`;
+}
+
 export async function send(op: string, args: Record<string, any> = {}): Promise<any> {
   const publication = args.publication !== undefined ? args.publication : getPublicationId();
   let payload = JSON.stringify({ ...args, publication });

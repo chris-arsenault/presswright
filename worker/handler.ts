@@ -17,8 +17,10 @@ const resourceDir = fs.existsSync(path.join(process.cwd(), "public"))
   : path.dirname(new URL(import.meta.url).pathname);
 
 let pool: Pool | null = null;
+let yarnPool: Pool | null | undefined = undefined;
 const bucket = process.env.ASSET_BUCKET || "";
-const s3 = bucket ? new S3Client({}) : null;
+const yarnBucket = process.env.YARN_ASSET_BUCKET || "";
+const s3 = bucket || yarnBucket ? new S3Client({}) : null;
 
 function getPool(): Pool {
   if (!pool) {
@@ -41,6 +43,37 @@ function getPool(): Pool {
     }
   }
   return pool;
+}
+
+function getYarnPool(): Pool | null {
+  if (yarnPool !== undefined) return yarnPool;
+  if (process.env.YARN_DATABASE_URL) {
+    yarnPool = new Pool({ connectionString: process.env.YARN_DATABASE_URL, max: 3 });
+    return yarnPool;
+  }
+  if (process.env.YARN_DB_NAME) {
+    const caPath = path.join(resourceDir, "certs", "rds-global-bundle.pem");
+    const isLambda = Boolean(process.env.AWS_LAMBDA_RUNTIME_API);
+    yarnPool = new Pool({
+      host: process.env.YARN_DB_HOST || process.env.DB_HOST,
+      port: Number(process.env.YARN_DB_PORT || process.env.DB_PORT || "5432"),
+      database: process.env.YARN_DB_NAME,
+      user: process.env.YARN_DB_USERNAME,
+      password: process.env.YARN_DB_PASSWORD,
+      max: 2,
+      ...(isLambda
+        ? {
+            ssl: {
+              ca: fs.readFileSync(caPath, "utf8"),
+              rejectUnauthorized: true,
+            },
+          }
+        : {}),
+    });
+    return yarnPool;
+  }
+  yarnPool = null;
+  return null;
 }
 
 function validName(k: string): boolean {
@@ -142,6 +175,7 @@ async function fetchAssets(
   keys: string[],
   variant: "art" | "proxy" | "font",
 ) {
+  const found = new Set<string>();
   for (let i = 0; i < keys.length; i += 4) {
     const batch = keys.slice(i, i + 4);
     const res = await getPool().query(
@@ -154,6 +188,33 @@ async function fetchAssets(
       if (!validName(row.asset)) continue;
       const data = await readObject(row.bytes, row.object_key);
       fs.writeFileSync(path.join(dir, row.variant, row.asset), data);
+      found.add(row.asset);
+    }
+  }
+  if (variant === "font") return;
+  const missing = keys.filter((k) => validName(k) && !found.has(k));
+  const yp = missing.length ? getYarnPool() : null;
+  if (!yp) return;
+  for (let i = 0; i < missing.length; i += 8) {
+    const batch = missing.slice(i, i + 8);
+    const res = await yp.query(
+      "SELECT id, bytes, coalesce(key, id) AS obj_key FROM asset WHERE id = ANY($1)",
+      [batch],
+    );
+    for (const row of res.rows) {
+      if (!validName(row.id)) continue;
+      let data: Buffer | null = null;
+      if (row.bytes && row.bytes.length > 0) {
+        data = Buffer.from(row.bytes);
+      } else if (s3 && yarnBucket && row.obj_key) {
+        const resp = await s3.send(
+          new GetObjectCommand({ Bucket: yarnBucket, Key: row.obj_key }),
+        );
+        data = await readStream(resp.Body);
+      }
+      if (data) {
+        fs.writeFileSync(path.join(dir, variant, row.id), data);
+      }
     }
   }
 }

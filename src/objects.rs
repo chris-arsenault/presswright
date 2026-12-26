@@ -32,22 +32,23 @@ pub async fn encode(
     Ok((vec![], Some(key)))
 }
 
-pub async fn serve(
-    app: &AppState,
+pub async fn serve_from(
+    s3: Option<&aws_sdk_s3::Client>,
+    bucket: Option<&str>,
     bytes: Vec<u8>,
     object_key: Option<String>,
     mime: &str,
 ) -> axum::response::Response {
     if let Some(key) = object_key {
-        let Some((s3, bucket)) = &app.s3 else {
+        let (Some(client), Some(bucket_name)) = (s3, bucket) else {
             return StatusCode::BAD_GATEWAY.into_response();
         };
         let Ok(cfg) = expiry(120) else {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };
-        if let Ok(req) = s3
+        if let Ok(req) = client
             .get_object()
-            .bucket(bucket)
+            .bucket(bucket_name)
             .key(key)
             .response_content_type(mime)
             .presigned(cfg)
@@ -72,6 +73,19 @@ pub async fn serve(
         bytes,
     )
         .into_response()
+}
+
+pub async fn serve(
+    app: &AppState,
+    bytes: Vec<u8>,
+    object_key: Option<String>,
+    mime: &str,
+) -> axum::response::Response {
+    let (s3, bucket) = match &app.s3 {
+        Some((c, b)) => (Some(c), Some(b.as_str())),
+        None => (None, None),
+    };
+    serve_from(s3, bucket, bytes, object_key, mime).await
 }
 
 pub async fn presign_put(

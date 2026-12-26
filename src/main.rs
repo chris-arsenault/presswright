@@ -24,6 +24,8 @@ mod worker;
 
 pub struct AppState {
     pub pool: PgPool,
+    pub yarn_pool: Option<PgPool>,
+    pub yarn_bucket: Option<String>,
     pub s3: Option<(aws_sdk_s3::Client, String)>,
     pub lambda: Option<(aws_sdk_lambda::Client, String)>,
     pub origin: Option<HeaderValue>,
@@ -344,6 +346,11 @@ async fn run_fetch_art(app: &Shared, uid: &str, a: &V, source: &V, bearer: Optio
         return Err("Unknown source artwork".into());
     }
     let _ = key(source, "edition")?;
+    if let Some(yarn) = &app.yarn_pool
+        && yarnomancy::read_asset_db(yarn, asset).await?.is_some()
+    {
+        return Ok(json!({"asset": asset, "added": 0, "shared": true}));
+    }
     let (mime, raw) = yarnomancy::fetch_asset(asset, bearer).await?;
     if !matches!(mime.as_str(), "image/jpeg" | "image/png" | "image/webp") {
         return Err("Unsupported image".into());
@@ -705,14 +712,18 @@ async fn run_sync_manuscript(
         if let Some(map) = s["proposals"].as_object_mut() {
             map.remove(p);
         }
-        let pulled = yarnomancy::push(
-            &target_edition,
-            key(source, "sha")?,
-            &proposal,
-            a["author"].as_str().unwrap_or("editor"),
-            bearer,
-        )
-        .await?;
+        let pulled = if let Some(yarn) = &app.yarn_pool {
+            yarnomancy::push_db(yarn, &target_edition, key(source, "sha")?, &proposal).await?
+        } else {
+            yarnomancy::push(
+                &target_edition,
+                key(source, "sha")?,
+                &proposal,
+                a["author"].as_str().unwrap_or("editor"),
+                bearer,
+            )
+            .await?
+        };
         let normalized = normalize_package(pulled)?;
         let doc = key(&proposal, "id")?;
         if !normalized["docs"][doc]["parts"]
@@ -735,11 +746,18 @@ async fn run_sync_manuscript(
         });
         normalized
     } else if act == "pull" || act == "rebind" {
-        normalize_package(yarnomancy::pull(&target_edition, bearer).await?)?
+        let pulled = if let Some(yarn) = &app.yarn_pool {
+            yarnomancy::pull_db(yarn, &target_edition).await?
+        } else {
+            yarnomancy::pull(&target_edition, bearer).await?
+        };
+        normalize_package(pulled)?
     } else {
         return Err("Invalid sync action".into());
     };
-    b["edition"] = json!(target_edition);
+    if b["edition"].as_str().is_none_or(str::is_empty) {
+        b["edition"] = json!(target_edition);
+    }
     if b["sha"] == source["sha"] && b != *source {
         return Err("Source changed without a new version".into());
     }
@@ -1046,6 +1064,58 @@ async fn run_mutation(
     Ok((receipt, book, None))
 }
 
+async fn run_list_assets(app: &Shared, uid: &str) -> Res {
+    let rows = sqlx::query(
+        "SELECT asset, variant, mime FROM pw_assets WHERE publication = $1 ORDER BY asset, variant",
+    )
+    .bind(uid)
+    .fetch_all(&app.pool)
+    .await
+    .map_err(store::err)?;
+    let mut items: Vec<V> = rows
+        .iter()
+        .map(|r| {
+            json!({
+                "id": r.get::<String, _>(0),
+                "variant": r.get::<String, _>(1),
+                "mime": r.get::<String, _>(2)
+            })
+        })
+        .collect();
+    if let Some(yarn) = &app.yarn_pool
+        && let Ok((source, _)) = store::read(&app.pool, uid, None).await
+    {
+        let mut seen: std::collections::HashSet<String> = rows
+            .iter()
+            .filter(|r| r.get::<String, _>(1) == "art")
+            .map(|r| r.get::<String, _>(0))
+            .collect();
+        let mut wanted = Vec::new();
+        for doc in source["docs"]
+            .as_object()
+            .into_iter()
+            .flat_map(|m| m.values())
+        {
+            for art in doc["art"].as_array().into_iter().flatten() {
+                if let Some(id) = art.as_str()
+                    && seen.insert(id.to_owned())
+                {
+                    wanted.push(id.to_owned());
+                }
+            }
+        }
+        for (id, mime) in yarnomancy::list_shared_assets_db(yarn, &wanted).await? {
+            items.push(json!({
+                "id": id,
+                "variant": "art",
+                "mime": mime,
+                "shared": true
+            }));
+        }
+    }
+    Ok(json!(items))
+}
+
 async fn try_quick_pub_op(app: &Shared, uid: &str, op: &str, a: &V) -> Result<Option<V>, String> {
     if op == "inspect_output" {
         let _ = key(a, "job")?;
@@ -1095,22 +1165,7 @@ async fn try_quick_pub_op(app: &Shared, uid: &str, op: &str, a: &V) -> Result<Op
         return Ok(Some(jobs::enqueue(app.clone(), uid, a).await?));
     }
     if op == "list_assets" {
-        let rows = sqlx::query(
-            "SELECT asset, variant, mime FROM pw_assets WHERE publication = $1 ORDER BY asset, variant",
-        )
-        .bind(uid)
-        .fetch_all(&app.pool)
-        .await
-        .map_err(store::err)?;
-        return Ok(Some(json!(
-            rows.iter()
-                .map(|r| json!({
-                    "id": r.get::<String, _>(0),
-                    "variant": r.get::<String, _>(1),
-                    "mime": r.get::<String, _>(2)
-                }))
-                .collect::<Vec<_>>()
-        )));
+        return Ok(Some(run_list_assets(app, uid).await?));
     }
     if matches!(op, "studio" | "state" | "read_history") {
         return Ok(Some(run_studio_summary(app, uid, op).await?));
@@ -1185,6 +1240,27 @@ async fn finalize_mutation(
     Ok(receipt)
 }
 
+async fn run_create_publication(app: &Shared, a: &V, bearer: Option<&str>) -> Res {
+    let mut package = a["package"].clone();
+    if package.is_null() {
+        let edition = key(a, "edition")?;
+        if a["openExisting"] == true
+            && let Some(existing) = store::find_publication_by_edition(&app.pool, edition).await?
+        {
+            return Ok(json!({"publication": existing, "existing": true}));
+        }
+        package = if let Some(yarn) = &app.yarn_pool {
+            yarnomancy::pull_db(yarn, edition).await?
+        } else {
+            yarnomancy::pull(edition, bearer).await?
+        };
+        if package["edition"].as_str().is_none_or(str::is_empty) {
+            package["edition"] = json!(edition);
+        }
+    }
+    store::create(&app.pool, package).await
+}
+
 async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
     if !a.is_object() {
         return Err("Expected an argument object".into());
@@ -1194,14 +1270,14 @@ async fn run(app: Shared, op: &str, mut a: V, actor: Actor) -> Res {
         a["author"] = json!(account);
     }
     let op = normalize_op(op, &mut a)?;
+    if op == "list_yarnomancy_editions" {
+        let Some(yarn) = &app.yarn_pool else {
+            return Ok(json!({"connected": false, "manuscripts": []}));
+        };
+        return yarnomancy::list_editions_db(yarn, &app.pool).await;
+    }
     if op == "create_publication" {
-        let mut package = a["package"].clone();
-        if package.is_null() {
-            let edition = key(&a, "edition")?;
-            package = yarnomancy::pull(edition, bearer.as_deref()).await?;
-            package["edition"] = json!(edition);
-        }
-        return store::create(&app.pool, package).await;
+        return run_create_publication(&app, &a, bearer.as_deref()).await;
     }
     if op == "studio" && a["publication"].is_null() {
         return store::library(&app.pool).await;
@@ -1641,6 +1717,10 @@ async fn main() -> Result<()> {
         None
     };
     let pool = store::connect(lambda).await?;
+    let yarn_pool = store::connect_yarn(lambda).await?;
+    let yarn_bucket = env::var("YARN_ASSET_BUCKET")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
     let aws_cfg =
         if env::var_os("ASSET_BUCKET").is_some() || env::var_os("WORKER_FUNCTION").is_some() {
             Some(aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await)
@@ -1668,6 +1748,8 @@ async fn main() -> Result<()> {
     );
     let state = Arc::new(AppState {
         pool,
+        yarn_pool,
+        yarn_bucket,
         s3,
         lambda: worker_lambda,
         origin,
@@ -1681,6 +1763,7 @@ async fn main() -> Result<()> {
         .route("/stage", post(stage))
         .route("/manifest", post(manifest))
         .route("/health", get(|| async { "ok" }))
+        .route("/media/yarn/{asset}", get(store::yarn_asset))
         .route(
             "/media/{uid}/{variant}/{asset}",
             get(store::asset).put(store::upload),

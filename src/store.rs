@@ -80,6 +80,62 @@ pub async fn connect(lambda: bool) -> Result<PgPool> {
     Ok(pool)
 }
 
+pub async fn connect_yarn(lambda: bool) -> Result<Option<PgPool>> {
+    if let Ok(url) = env::var("YARN_DATABASE_URL")
+        && !url.trim().is_empty()
+    {
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&url)
+            .await?;
+        return Ok(Some(pool));
+    }
+    let Ok(db_name) = env::var("YARN_DB_NAME") else {
+        return Ok(None);
+    };
+    if db_name.trim().is_empty() {
+        return Ok(None);
+    }
+    let host = env::var("YARN_DB_HOST").or_else(|_| env::var("DB_HOST"))?;
+    let port: u16 = env::var("YARN_DB_PORT")
+        .or_else(|_| env::var("DB_PORT"))?
+        .parse()?;
+    let username = env::var("YARN_DB_USERNAME")?;
+    let password = env::var("YARN_DB_PASSWORD")?;
+    let mut options = PgConnectOptions::new()
+        .host(&host)
+        .port(port)
+        .database(&db_name)
+        .username(&username)
+        .password(&password);
+    if lambda {
+        options = options
+            .ssl_mode(PgSslMode::VerifyFull)
+            .ssl_root_cert_from_pem(RDS_CA_BUNDLE.to_vec());
+    }
+    let pool = PgPoolOptions::new()
+        .max_connections(3)
+        .connect_with(options)
+        .await?;
+    Ok(Some(pool))
+}
+
+pub async fn find_publication_by_edition(
+    pool: &PgPool,
+    edition_id: &str,
+) -> Result<Option<String>, String> {
+    query_scalar::<_, String>(
+        "SELECT p.id FROM pw_publications p \
+         JOIN pw_sources b ON (b.publication, b.stamp) = (p.id, p.stamp) \
+         WHERE p.state IS NOT NULL AND b.manuscript->>'edition' = $1 \
+         ORDER BY p.created_at DESC LIMIT 1",
+    )
+    .bind(edition_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(err)
+}
+
 pub async fn library(pool: &PgPool) -> Res {
     let rows = sqlx::query(
         "SELECT p.id, p.title, p.head, p.stamp, jsonb_array_length(p.state->'orders'), \
@@ -711,6 +767,33 @@ pub async fn upload(
     ingest_asset(&app, &uid, &variant, &asset, mime, bytes.to_vec()).await
 }
 
+async fn serve_shared_yarn_asset(app: &Shared, k: &str) -> axum::response::Response {
+    if !valid_name(k) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let Some(yarn) = &app.yarn_pool else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match presswright::yarnomancy::read_asset_db(yarn, k).await {
+        Ok(Some((mime, Some(bytes), _))) => {
+            objects::serve_from(None, None, bytes, None, &mime).await
+        }
+        Ok(Some((mime, None, obj_key))) => {
+            let client = app.s3.as_ref().map(|(c, _)| c);
+            let bucket = app.yarn_bucket.as_deref();
+            objects::serve_from(client, bucket, vec![], Some(obj_key), &mime).await
+        }
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+pub async fn yarn_asset(
+    State(app): State<Shared>,
+    Path(k): Path<String>,
+) -> axum::response::Response {
+    serve_shared_yarn_asset(&app, &k).await
+}
+
 pub async fn asset(
     State(app): State<Shared>,
     Path((uid, variant, k)): Path<(String, String, String)>,
@@ -731,6 +814,9 @@ pub async fn asset(
             let bytes: Vec<u8> = r.get(1);
             let object_key: Option<String> = r.get(2);
             objects::serve(&app, bytes, object_key, &mime).await
+        }
+        Ok(None) if matches!(variant.as_str(), "art" | "proxy") => {
+            serve_shared_yarn_asset(&app, &k).await
         }
         _ => StatusCode::NOT_FOUND.into_response(),
     }

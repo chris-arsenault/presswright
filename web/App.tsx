@@ -1240,11 +1240,26 @@ function StudioApp() {
 
 const root = createRoot(document.getElementById("root")!);
 const publication = getPublicationId();
+const yarnEdition = new URLSearchParams(location.search).get("yarn_edition");
 
 connect()
   .then(async (ready) => {
     if (!ready) {
       await signIn();
+      return;
+    }
+    if (!publication && yarnEdition) {
+      root.render(
+        <div className="shelf">
+          <small>Presswright</small>
+          <h1>Opening from Yarnomancy…</h1>
+        </div>,
+      );
+      const r = await api("create_publication", {
+        edition: yarnEdition,
+        openExisting: true,
+      });
+      location.replace("?publication=" + encodeURIComponent(r.publication));
       return;
     }
     if (!publication) {
