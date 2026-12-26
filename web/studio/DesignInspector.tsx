@@ -19,7 +19,17 @@ import {
   Upload,
 } from "lucide-react";
 import { send, uploadAsset } from "../api";
-import { displayText, graphemes, names, style, styleSources } from "../engine";
+import { suggestions } from "../bindings";
+import {
+  bindDocument,
+  compose,
+  displayText,
+  fonts,
+  graphemes,
+  names,
+  style,
+  styleSources,
+} from "../engine";
 import { Inheritance } from "../Inheritance";
 import { promote } from "../templates";
 import { describe } from "../typography";
@@ -120,6 +130,7 @@ export function DesignInspector({
     layerPath,
     setTarget,
     setLayerPath,
+    openTemplates,
     patchDoc,
     patchSettings,
     patchTemplates,
@@ -268,15 +279,26 @@ export function DesignInspector({
     }
   }
 
-  async function runSpecimen() {
+  function runSpecimen() {
     try {
-      const { branch } = useStudio.getState();
-      const res = await send("inspect_typography", {
-        id: activeOwner,
-        body: specimenText,
-        ...(branch ? { alternative: branch } : {}),
+      const idx = t.font || 0;
+      const face = fonts[idx] || fonts[0];
+      const missing: string[] = [];
+      if (face) {
+        for (const ch of Array.from(specimenText)) {
+          if (ch.trim() && !face.charToGlyph(ch).index && !missing.includes(ch)) {
+            missing.push(ch);
+          }
+        }
+      }
+      const faces = allFonts.map((fn, i) => {
+        try {
+          return describe(i);
+        } catch {
+          return { name: fn };
+        }
       });
-      setSpecimenRes(res);
+      setSpecimenRes({ index: idx, faces, missing });
     } catch (err: any) {
       setToast(err.message || String(err));
     }
@@ -440,16 +462,44 @@ export function DesignInspector({
             ))}
           </div>
 
-          <SwatchPicker
-            label="Fill"
-            value={layerObj.color || "#ede7d9"}
-            onChange={(color) => patchLayer({ color }, "Container fill")}
-          />
-          <SwatchPicker
-            label="Gradient"
-            value={layerObj.gradient || layerObj.color || "#ede7d9"}
-            onChange={(gradient) => patchLayer({ gradient }, "Container gradient")}
-          />
+          {layerObj.text || layerObj.sourcePart ? (
+            <>
+              <SwatchPicker
+                label="Text Ink"
+                value={layerObj.textColor || layerObj.color || t.ink}
+                onChange={(textColor) => patchLayer({ textColor }, "Container text color")}
+              />
+              <div className="row">
+                <SwatchPicker
+                  label="Box Fill"
+                  value={layerObj.fill || "#ede7d9"}
+                  onChange={(fill) => patchLayer({ fill }, "Container fill")}
+                />
+                {layerObj.fill && (
+                  <button
+                    className="ghost-sm"
+                    title="Transparent background"
+                    onClick={() => patchLayer({ fill: undefined }, "Clear container fill")}
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+            </>
+          ) : (
+            <>
+              <SwatchPicker
+                label="Fill"
+                value={layerObj.fill || layerObj.color || "#ede7d9"}
+                onChange={(color) => patchLayer({ color, fill: color }, "Container fill")}
+              />
+              <SwatchPicker
+                label="Gradient"
+                value={layerObj.gradient || layerObj.fill || layerObj.color || "#ede7d9"}
+                onChange={(gradient) => patchLayer({ gradient }, "Container gradient")}
+              />
+            </>
+          )}
 
           <small className="section-head">Nested Children ({(layerObj.children || []).length})</small>
           <div className="row">
@@ -624,10 +674,26 @@ export function DesignInspector({
         </select>
         <button
           className="outline"
-          onClick={async () => {
+          onClick={() => {
             try {
-              const res = await send("inspect_bindings", { id: activeOwner });
-              setBindingRepair(res.unresolved || []);
+              const bound = bindDocument(doc, draft);
+              const unresolved = [
+                ...(bound.notes || [])
+                  .filter((n: any) => n.unresolved)
+                  .map((n: any) => ({
+                    binding: n.id,
+                    reason: n.unresolved,
+                    candidates: suggestions(doc, n),
+                  })),
+                ...(bound.slots || [])
+                  .filter((sl: any) => sl.unresolved)
+                  .map((sl: any) => ({
+                    binding: sl.id,
+                    reason: sl.unresolved,
+                    candidates: suggestions(doc, sl),
+                  })),
+              ];
+              setBindingRepair(unresolved);
             } catch (err: any) {
               setToast(err.message || String(err));
             }
@@ -1274,14 +1340,33 @@ export function DesignInspector({
         {namedTemplates.length > 1 && (
           <button
             className="outline"
-            title="Score all named templates in context"
-            onClick={async () => {
+            title="Score all named templates locally"
+            onClick={() => {
               try {
-                const res = await send("rank_templates", {
-                  id: activeOwner,
-                  assets: namedTemplates,
-                });
-                setRankings(res.rankings || []);
+                const baseline = compose({ ...doc, firstFolio: actualFirst }, draft);
+                const scored = namedTemplates
+                  .map((name) => {
+                    const trialState = {
+                      ...draft,
+                      design: {
+                        ...draft.design,
+                        [activeOwner]: { ...(draft.design?.[activeOwner] || {}), template: name },
+                      },
+                    };
+                    const pages = compose({ ...doc, firstFolio: actualFirst }, trialState);
+                    const issues = pages.flatMap((pg) => pg.issues || []);
+                    const pageDelta = pages.length - baseline.length;
+                    const score = 100 - issues.length * 14 - Math.abs(pageDelta) * 5;
+                    return {
+                      name,
+                      score,
+                      pageDelta,
+                      folios: pages.map((_, idx) => actualFirst + idx),
+                      issues,
+                    };
+                  })
+                  .sort((a, b) => b.score - a.score);
+                setRankings(scored);
               } catch (err: any) {
                 setToast(err.message || String(err));
               }
@@ -1473,6 +1558,149 @@ export function DesignInspector({
         ]}
       />
 
+      <small className="section-head">Custom Templates, Headers &amp; Backgrounds</small>
+      <div className="ot-panel">
+        <div className="row">
+          <select
+            aria-label="Custom background"
+            value={design.backgroundTemplate || ""}
+            onChange={(e) =>
+              patchDoc(
+                activeOwner,
+                { backgroundTemplate: e.target.value || null },
+                "Apply custom background",
+              )
+            }
+          >
+            <option value="">
+              Background: {t.backgroundTemplate ? `Inherited (${t.backgroundTemplate})` : "None"}
+            </option>
+            {Object.keys(draft.settings?.backgrounds || {}).map((name) => (
+              <option key={name} value={name}>
+                {name}
+              </option>
+            ))}
+          </select>
+          <button
+            className="outline"
+            title="Create or edit custom backgrounds"
+            onClick={() => openTemplates("backgrounds")}
+          >
+            Create
+          </button>
+        </div>
+
+        <div className="row">
+          <select
+            aria-label="Custom chapter header"
+            value={design.chapterHeaderTemplate || ""}
+            onChange={(e) =>
+              patchDoc(
+                activeOwner,
+                { chapterHeaderTemplate: e.target.value || null },
+                "Apply custom chapter header",
+              )
+            }
+          >
+            <option value="">
+              Chapter Header:{" "}
+              {t.chapterHeaderTemplate ? `Inherited (${t.chapterHeaderTemplate})` : "Default"}
+            </option>
+            {Object.keys(draft.settings?.chapterHeaders || {}).map((name) => (
+              <option key={name} value={name}>
+                {name}
+              </option>
+            ))}
+          </select>
+          <button
+            className="outline"
+            title="Create or edit custom chapter headers"
+            onClick={() => openTemplates("chapterHeaders")}
+          >
+            Create
+          </button>
+        </div>
+
+        <div className="row">
+          <select
+            aria-label="Custom running header"
+            value={design.runningHeaderTemplate || ""}
+            onChange={(e) =>
+              patchDoc(
+                activeOwner,
+                { runningHeaderTemplate: e.target.value || null },
+                "Apply custom running header",
+              )
+            }
+          >
+            <option value="">
+              Running Header:{" "}
+              {t.runningHeaderTemplate ? `Inherited (${t.runningHeaderTemplate})` : "Default"}
+            </option>
+            {Object.keys(draft.settings?.runningHeaders || {}).map((name) => (
+              <option key={name} value={name}>
+                {name}
+              </option>
+            ))}
+          </select>
+          <button
+            className="outline"
+            title="Create or edit custom running headers & footers"
+            onClick={() => openTemplates("running")}
+          >
+            Create
+          </button>
+        </div>
+
+        <div className="row">
+          <select
+            aria-label="Custom running footer"
+            value={design.runningFooterTemplate || ""}
+            onChange={(e) =>
+              patchDoc(
+                activeOwner,
+                { runningFooterTemplate: e.target.value || null },
+                "Apply custom running footer",
+              )
+            }
+          >
+            <option value="">
+              Running Footer:{" "}
+              {t.runningFooterTemplate ? `Inherited (${t.runningFooterTemplate})` : "Default"}
+            </option>
+            {Object.keys(draft.settings?.runningFooters || {}).map((name) => (
+              <option key={name} value={name}>
+                {name}
+              </option>
+            ))}
+          </select>
+          <button
+            className="outline"
+            title="Create or edit custom running headers & footers"
+            onClick={() => openTemplates("running")}
+          >
+            Create
+          </button>
+        </div>
+
+        <Scrubber
+          label="Title Drop"
+          value={Number(t.titleOffsetY ?? t.chapterHeader?.offsetY ?? 0)}
+          min={0}
+          max={240}
+          step={2}
+          unit=" pt"
+          source={src.titleOffsetY}
+          onStart={snapshotUndo}
+          onChange={(titleOffsetY) => patchDoc(activeOwner, { titleOffsetY }, "Title offset", false)}
+          onReset={() => patchDoc(activeOwner, { titleOffsetY: null }, "Reset title offset")}
+        />
+
+        <button className="primary" onClick={() => openTemplates("templates")}>
+          Open Templates &amp; Backgrounds Studio →
+        </button>
+      </div>
+
       <small className="section-head">Page, Flow &amp; Constraints</small>
       <Segmented
         value={t.start || "any"}
@@ -1486,6 +1714,66 @@ export function DesignInspector({
           { value: "verso", label: "Verso" },
         ]}
       />
+      {(doc.group_id || doc.group) && (() => {
+        const secKey = doc.group_id || doc.group;
+        const secStyle = draft.settings?.sectionStyles?.[secKey] || {};
+        const isCombined = secStyle.start === "continuous";
+        return (
+          <div className="ot-panel">
+            <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
+              <small>Section: <strong>{doc.group || secKey}</strong></small>
+              <button
+                className={isCombined ? "primary" : "outline"}
+                title="Flow all works in this section together in print without merging them in Yarnomancy"
+                onClick={() => {
+                  if (isCombined) {
+                    patchSettings(
+                      { sectionStyles: { [secKey]: { start: null, sectionBreak: null, separation: null } } },
+                      `Separate section ${secKey}`,
+                    );
+                  } else {
+                    patchSettings(
+                      {
+                        sectionStyles: {
+                          [secKey]: {
+                            start: "continuous",
+                            sectionBreak: "ornament",
+                            separation: 14,
+                          },
+                        },
+                      },
+                      `Combine section ${secKey}`,
+                    );
+                  }
+                }}
+              >
+                {isCombined ? "Combined ✓" : "Combine section"}
+              </button>
+            </div>
+            {isCombined && (
+              <>
+                <small className="muted">Break between joined works (Yarnomancy stays separate)</small>
+                <Segmented
+                  value={secStyle.sectionBreak || t.sectionBreak || "ornament"}
+                  onChange={(sectionBreak) =>
+                    patchSettings(
+                      { sectionStyles: { [secKey]: { sectionBreak } } },
+                      `Section break ${sectionBreak}`,
+                    )
+                  }
+                  options={[
+                    { value: "none", label: "None" },
+                    { value: "space", label: "Space" },
+                    { value: "ornament", label: "Rule" },
+                    { value: "compact", label: "Subhead" },
+                    { value: "heading", label: "Full" },
+                  ]}
+                />
+              </>
+            )}
+          </div>
+        );
+      })()}
 
       <div className="scrub-grid">
         <Scrubber label="Margin" value={Number(t.margin)} min={18} max={120} step={1} unit=" pt" source={src.margin} onStart={snapshotUndo} onChange={(margin) => patchDoc(activeOwner, { margin }, "Margin", false)} onReset={() => patchDoc(activeOwner, { margin: null }, "Reset margin")} />

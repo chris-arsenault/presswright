@@ -69,23 +69,408 @@ export const defaults = {
   minLines: 2,
   floatWidth: 0.46,
   ppi: 300,
+  headerStyle: "classic",
+  sectionBreak: "heading",
 };
+
+export type RunningConfig = {
+  preset: string;
+  versoLeft: string;
+  versoCenter: string;
+  versoRight: string;
+  rectoLeft: string;
+  rectoCenter: string;
+  rectoRight: string;
+  rule: boolean;
+  ruleColor?: string;
+  ruleWidth?: number;
+  size: number;
+  font?: number;
+  color?: string;
+  tracking?: number;
+  uppercase: boolean;
+  suppressOnOpener?: boolean;
+  folioStyle?: "arabic" | "roman" | "roman-lower" | "none";
+};
+
+export type PageBackgroundSpec = {
+  mode: "none" | "solid" | "gradient" | "image";
+  color?: string;
+  gradientTo?: string;
+  image?: string;
+  opacity?: number;
+  wash?: string;
+  washOpacity?: number;
+  zoom?: number;
+  x?: number;
+  y?: number;
+  brightness?: number;
+  contrast?: number;
+  saturate?: number;
+  border?: "none" | "single" | "double" | "inset";
+  borderColor?: string;
+  borderWidth?: number;
+  borderInset?: number;
+  print?: boolean;
+};
+
+export type ChapterHeaderSpec = {
+  enabled?: boolean;
+  showKind?: boolean;
+  kindPosition?: "above" | "below";
+  kindSize?: number;
+  kindFont?: number;
+  kindColor?: string;
+  kindTracking?: number;
+  kindUppercase?: boolean;
+  titleFont?: number;
+  titleSize?: number;
+  titleColor?: string;
+  titleAlign?: "left" | "center" | "right";
+  offsetY?: number;
+  topRule?: boolean;
+  bottomRule?: boolean;
+  ruleColor?: string;
+  ruleThickness?: number;
+  ruleWidthPct?: number;
+  ornament?: string;
+  bannerColor?: string;
+  bannerOpacity?: number;
+  bannerImage?: string;
+  bannerPadding?: number;
+  spaceAfter?: number;
+};
+
+export function defaultBackgroundSpec(): PageBackgroundSpec {
+  return {
+    mode: "solid",
+    color: "#f6f0e2",
+    gradientTo: "#e7dec8",
+    image: "",
+    opacity: 0.35,
+    wash: "#fffcf5",
+    washOpacity: 0.45,
+    zoom: 1,
+    x: 0.5,
+    y: 0.5,
+    brightness: 1,
+    contrast: 1,
+    saturate: 1,
+    border: "none",
+    borderColor: "#923f30",
+    borderWidth: 0.75,
+    borderInset: 24,
+    print: true,
+  };
+}
+
+export function defaultChapterHeaderSpec(): ChapterHeaderSpec {
+  return {
+    enabled: true,
+    showKind: true,
+    kindPosition: "above",
+    kindSize: 8,
+    kindFont: 1,
+    kindColor: "",
+    kindTracking: 1.2,
+    kindUppercase: true,
+    titleFont: 1,
+    titleSize: 28,
+    titleColor: "",
+    titleAlign: "left",
+    offsetY: 0,
+    topRule: false,
+    bottomRule: false,
+    ruleColor: "",
+    ruleThickness: 0.75,
+    ruleWidthPct: 100,
+    ornament: "",
+    bannerColor: "",
+    bannerOpacity: 0.14,
+    bannerImage: "",
+    bannerPadding: 14,
+    spaceAfter: 14,
+  };
+}
+
+export const CHAPTER_HEADER_PRESETS = [
+  "classic",
+  "centered",
+  "ruled",
+  "editorial",
+  "minimal",
+  "compact",
+  "none",
+] as const;
+
+export const RUNNING_HEADER_PRESETS: Record<string, Omit<RunningConfig, "preset">> = {
+  classic: {
+    versoLeft: "{runningTitle}",
+    versoCenter: "",
+    versoRight: "{section}",
+    rectoLeft: "{runningTitle}",
+    rectoCenter: "",
+    rectoRight: "{section}",
+    rule: true,
+    size: 7.4,
+    uppercase: true,
+  },
+  "book-and-chapter": {
+    versoLeft: "{book}",
+    versoCenter: "",
+    versoRight: "",
+    rectoLeft: "",
+    rectoCenter: "",
+    rectoRight: "{title}",
+    rule: true,
+    size: 7.5,
+    uppercase: true,
+  },
+  centered: {
+    versoLeft: "",
+    versoCenter: "{book}",
+    versoRight: "",
+    rectoLeft: "",
+    rectoCenter: "{section}",
+    rectoRight: "",
+    rule: true,
+    size: 7.5,
+    uppercase: true,
+  },
+  editorial: {
+    versoLeft: "{volume}",
+    versoCenter: "",
+    versoRight: "",
+    rectoLeft: "",
+    rectoCenter: "",
+    rectoRight: "{title}",
+    rule: false,
+    size: 7.8,
+    uppercase: false,
+  },
+  minimal: {
+    versoLeft: "{shortTitle}",
+    versoCenter: "",
+    versoRight: "",
+    rectoLeft: "",
+    rectoCenter: "",
+    rectoRight: "{section}",
+    rule: false,
+    size: 7.2,
+    uppercase: true,
+  },
+  none: {
+    versoLeft: "",
+    versoCenter: "",
+    versoRight: "",
+    rectoLeft: "",
+    rectoCenter: "",
+    rectoRight: "",
+    rule: false,
+    size: 7.4,
+    uppercase: true,
+  },
+};
+
+export const RUNNING_FOOTER_PRESETS: Record<string, Omit<RunningConfig, "preset">> = {
+  "centered-folio": {
+    versoLeft: "",
+    versoCenter: "{folio}",
+    versoRight: "",
+    rectoLeft: "",
+    rectoCenter: "{folio}",
+    rectoRight: "",
+    rule: true,
+    size: 9,
+    uppercase: false,
+    folioStyle: "arabic",
+  },
+  "outer-folio": {
+    versoLeft: "{folio}",
+    versoCenter: "",
+    versoRight: "",
+    rectoLeft: "",
+    rectoCenter: "",
+    rectoRight: "{folio}",
+    rule: false,
+    size: 9,
+    uppercase: false,
+    folioStyle: "arabic",
+  },
+  "folio-with-section": {
+    versoLeft: "{folio}",
+    versoCenter: "",
+    versoRight: "{book}",
+    rectoLeft: "{section}",
+    rectoCenter: "",
+    rectoRight: "{folio}",
+    rule: true,
+    size: 8.2,
+    uppercase: false,
+    folioStyle: "arabic",
+  },
+  "minimal-folio": {
+    versoLeft: "",
+    versoCenter: "{folio}",
+    versoRight: "",
+    rectoLeft: "",
+    rectoCenter: "{folio}",
+    rectoRight: "",
+    rule: false,
+    size: 8.5,
+    uppercase: false,
+    folioStyle: "arabic",
+  },
+  none: {
+    versoLeft: "",
+    versoCenter: "",
+    versoRight: "",
+    rectoLeft: "",
+    rectoCenter: "",
+    rectoRight: "",
+    rule: false,
+    size: 9,
+    uppercase: false,
+    folioStyle: "none",
+  },
+};
+
+export function toRoman(num: number): string {
+  if (!Number.isFinite(num) || num <= 0) return String(num);
+  const table: Array<[number, string]> = [
+    [1000, "M"],
+    [900, "CM"],
+    [500, "D"],
+    [400, "CD"],
+    [100, "C"],
+    [90, "XC"],
+    [50, "L"],
+    [40, "XL"],
+    [10, "X"],
+    [9, "IX"],
+    [5, "V"],
+    [4, "IV"],
+    [1, "I"],
+  ];
+  let n = Math.floor(num);
+  let out = "";
+  for (const [val, sym] of table) {
+    while (n >= val) {
+      out += sym;
+      n -= val;
+    }
+  }
+  return out;
+}
+
+export function resolveRunningHeader(raw: any): RunningConfig {
+  if (!raw) return { preset: "classic", ...RUNNING_HEADER_PRESETS.classic };
+  if (typeof raw === "string") {
+    const preset = RUNNING_HEADER_PRESETS[raw] ? raw : "classic";
+    return { preset, ...RUNNING_HEADER_PRESETS[preset] };
+  }
+  const preset =
+    typeof raw.preset === "string" && RUNNING_HEADER_PRESETS[raw.preset]
+      ? raw.preset
+      : "classic";
+  return {
+    preset: raw.preset || preset,
+    ...RUNNING_HEADER_PRESETS[preset],
+    ...raw,
+  };
+}
+
+export function resolveRunningFooter(raw: any): RunningConfig {
+  if (!raw) return { preset: "centered-folio", ...RUNNING_FOOTER_PRESETS["centered-folio"] };
+  if (typeof raw === "string") {
+    const preset = RUNNING_FOOTER_PRESETS[raw] ? raw : "centered-folio";
+    return { preset, ...RUNNING_FOOTER_PRESETS[preset] };
+  }
+  const preset =
+    typeof raw.preset === "string" && RUNNING_FOOTER_PRESETS[raw.preset]
+      ? raw.preset
+      : "centered-folio";
+  return {
+    preset: raw.preset || preset,
+    ...RUNNING_FOOTER_PRESETS[preset],
+    ...raw,
+  };
+}
+
+export function renderRunningToken(
+  tpl: string,
+  ctx: {
+    book?: string;
+    volume?: string;
+    section?: string;
+    title?: string;
+    shortTitle?: string;
+    runningTitle?: string;
+    kind?: string;
+    folio: number;
+    folioStyle?: "arabic" | "roman" | "roman-lower" | "none";
+    uppercase?: boolean;
+  },
+): string {
+  if (!tpl) return "";
+  const folioText =
+    ctx.folioStyle === "none"
+      ? ""
+      : ctx.folioStyle === "roman"
+        ? toRoman(ctx.folio)
+        : ctx.folioStyle === "roman-lower"
+          ? toRoman(ctx.folio).toLowerCase()
+          : String(ctx.folio);
+  const replaced = tpl
+    .replace(/\{book\}/g, ctx.book || ctx.runningTitle || ctx.volume || "")
+    .replace(/\{volume\}/g, ctx.volume || "")
+    .replace(/\{section\}/g, ctx.section || ctx.volume || "")
+    .replace(/\{title\}/g, ctx.title || "")
+    .replace(/\{shortTitle\}/g, ctx.shortTitle || ctx.title || "")
+    .replace(/\{runningTitle\}/g, ctx.runningTitle || ctx.book || ctx.title || "")
+    .replace(/\{kind\}/g, (ctx.kind || "").replace(/[-_]/g, " "))
+    .replace(/\{folioRomanLower\}/g, toRoman(ctx.folio).toLowerCase())
+    .replace(/\{folioRoman\}/g, toRoman(ctx.folio))
+    .replace(/\{folio\}/g, folioText)
+    .trim();
+  return (ctx.uppercase ? replaced.toUpperCase() : replaced).slice(0, 44);
+}
 const isInlineRole = (role?: string) =>
   role === "inline" || role === "plate-inline";
 function cascade(d: any, s: any) {
   const v =
     d.printVolume ?? s.orders?.findIndex((l: string[]) => l.includes(d.id));
-  const { sectionStyles, volumeStyles, covers, ...settings } = s.settings || {};
+  const {
+    sectionStyles,
+    volumeStyles,
+    covers,
+    backgrounds,
+    chapterHeaders,
+    runningHeaders,
+    runningFooters,
+    ...settings
+  } = s.settings || {};
   void covers;
+  void backgrounds;
+  void chapterHeaders;
+  void runningHeaders;
+  void runningFooters;
+  const volStyle = volumeStyles?.[v];
+  const secStyle = sectionStyles?.[d.group_id || d.group];
+  const templates = s.templates || {};
+  const workDesign = s.design?.[d.id];
   return [
     ["Default", defaults],
     ["Source", d.slots?.[0]?.role === "plate" ? { wrap: "plate" } : {}],
+    ["Publication", settings.template ? templates[settings.template] : undefined],
     ["Publication", settings],
-    ["Volume", volumeStyles?.[v]],
-    ["Section", sectionStyles?.[d.group_id || d.group]],
-    ["Kind", s.templates[d.kind]],
-    ["Template", s.templates[s.design[d.id]?.template]],
-    ["Work", s.design[d.id]],
+    ["Volume", volStyle?.template ? templates[volStyle.template] : undefined],
+    ["Volume", volStyle],
+    ["Section", secStyle?.template ? templates[secStyle.template] : undefined],
+    ["Section", secStyle],
+    ["Kind", templates[d.kind]],
+    ["Template", templates[workDesign?.template]],
+    ["Work", workDesign],
   ] as const;
 }
 export function styleSources(d: any, s: any) {
@@ -98,6 +483,31 @@ const q = (n: number) => Math.round(n * 1000) / 1000;
 
 export function style(d: any, s: any): any {
   const result: any = Object.assign({}, ...cascade(d, s).map((row) => row[1]));
+  const lib = s?.settings || {};
+  if (result.backgroundTemplate && lib.backgrounds?.[result.backgroundTemplate]) {
+    result.backgroundSpec = {
+      ...lib.backgrounds[result.backgroundTemplate],
+      ...(result.backgroundSpec || {}),
+    };
+  }
+  if (result.chapterHeaderTemplate && lib.chapterHeaders?.[result.chapterHeaderTemplate]) {
+    result.chapterHeader = {
+      ...lib.chapterHeaders[result.chapterHeaderTemplate],
+      ...(result.chapterHeader || {}),
+    };
+  }
+  if (result.runningHeaderTemplate && lib.runningHeaders?.[result.runningHeaderTemplate]) {
+    result.runningHeader = {
+      ...lib.runningHeaders[result.runningHeaderTemplate],
+      ...(typeof result.runningHeader === "object" ? result.runningHeader : {}),
+    };
+  }
+  if (result.runningFooterTemplate && lib.runningFooters?.[result.runningFooterTemplate]) {
+    result.runningFooter = {
+      ...lib.runningFooters[result.runningFooterTemplate],
+      ...(typeof result.runningFooter === "object" ? result.runningFooter : {}),
+    };
+  }
   if (result.layers?.length)
     result.layers = instantiate(result.layers, d, result, measure);
   return result;
@@ -424,7 +834,66 @@ export function compose(d: any, s: any): Page[] {
     );
     box(0, 0, w, h, t.paper);
     p.ops[0].proofOnly = !t.printPaper;
-    if (t.background)
+    const bgSpec: PageBackgroundSpec | undefined = t.backgroundSpec;
+    if (bgSpec && bgSpec.mode !== "none") {
+      const bleedW = w + 2 * t.bleed;
+      const bleedH = h + 2 * t.bleed;
+      const printBg = bgSpec.print ?? true;
+      if (bgSpec.mode === "solid" && bgSpec.color) {
+        box(-t.bleed, -t.bleed, bleedW, bleedH, bgSpec.color);
+        p.ops.at(-1).proofOnly = !printBg;
+      } else if (bgSpec.mode === "gradient" && bgSpec.color) {
+        box(-t.bleed, -t.bleed, bleedW, bleedH, bgSpec.color);
+        const gradOp = p.ops.at(-1);
+        gradOp.gradient = bgSpec.gradientTo || t.paper;
+        gradOp.proofOnly = !printBg;
+      } else if (bgSpec.mode === "image" && bgSpec.image) {
+        const bgImg = picture(
+          bgSpec.image,
+          -t.bleed,
+          -t.bleed,
+          bleedW,
+          bleedH,
+          "background",
+        );
+        bgImg.grade = {
+          ...(bgImg.grade || {}),
+          opacity: bgSpec.opacity ?? 1,
+          zoom: bgSpec.zoom ?? 1,
+          x: bgSpec.x ?? 0.5,
+          y: bgSpec.y ?? 0.5,
+          brightness: bgSpec.brightness ?? 1,
+          contrast: bgSpec.contrast ?? 1,
+          saturate: bgSpec.saturate ?? 1,
+        };
+      }
+      if (bgSpec.wash && (bgSpec.washOpacity ?? 0) > 0) {
+        box(-t.bleed, -t.bleed, bleedW, bleedH, bgSpec.wash);
+        const washOp = p.ops.at(-1);
+        washOp.opacity = Math.max(0, Math.min(0.95, bgSpec.washOpacity ?? 0));
+        washOp.proofOnly = !printBg;
+      }
+      if (bgSpec.border && bgSpec.border !== "none") {
+        const inset = Math.max(8, Math.min(Math.min(w, h) * 0.25, bgSpec.borderInset ?? 22));
+        const bw = Math.max(0.3, Math.min(8, bgSpec.borderWidth ?? 0.75));
+        const bc = bgSpec.borderColor || t.accent;
+        const drawFrame = (ins: number, thickness: number) => {
+          const fw = w - 2 * ins;
+          const fh = h - 2 * ins;
+          if (fw <= 10 || fh <= 10) return;
+          box(ins, ins, fw, thickness, bc);
+          box(ins, h - ins - thickness, fw, thickness, bc);
+          box(ins, ins, thickness, fh, bc);
+          box(w - ins - thickness, ins, thickness, fh, bc);
+        };
+        drawFrame(inset, bw);
+        if (bgSpec.border === "double") {
+          drawFrame(inset + bw + 3.5, Math.max(0.35, bw * 0.65));
+        } else if (bgSpec.border === "inset") {
+          drawFrame(inset + 6, Math.max(0.35, bw * 0.5));
+        }
+      }
+    } else if (t.background) {
       picture(
         t.background,
         -t.bleed,
@@ -433,32 +902,205 @@ export function compose(d: any, s: any): Page[] {
         h + 2 * t.bleed,
         "background",
       );
-    if (!(t.suppressOpener && !d.continuation && pages.length === 1)) {
-      text(
-        (t.runningTitle ?? d.runningTitle ?? "").toUpperCase().slice(0, 28),
-        m,
-        29,
-        7.4,
-        1,
-        t.accent,
-        "",
-        1.1,
-      );
-      const run = (d.group || d.volumeTitle || "").toUpperCase().slice(0, 31);
-      text(
-        run,
-        w - m - t.gutter - width(run, 0, 7.3, 0.7),
-        29,
-        7.3,
-        0,
-        t.ink,
-        "",
-        0.7,
-      );
-      box(m, 38, area, 0.55, t.accent);
     }
-    box(m, h - 34, area, 0.45, t.accent);
-    text(String(pages.length), w / 2 - 3, h - 17, 9, 0, t.accent, "folio");
+    const runHeader = resolveRunningHeader(t.runningHeader);
+    const runFooter = resolveRunningFooter(t.runningFooter);
+    const suppressHeader =
+      (t.suppressOpener || runHeader.suppressOnOpener) &&
+      !d.continuation &&
+      pages.length === 1;
+    const curFolio = (d.firstFolio || 1) + pages.length - 1;
+    const versoNow = curFolio % 2 === 0;
+    const runCtx = {
+      book: t.runningTitle ?? d.bookTitle ?? d.runningTitle ?? "",
+      volume: d.volumeTitle || "",
+      section: d.group || d.volumeTitle || "",
+      title: d.heading || d.title || "",
+      shortTitle: t.shortTitle || d.title || "",
+      runningTitle: t.runningTitle ?? d.runningTitle ?? "",
+      kind: d.kind || "",
+      folio: curFolio,
+      folioStyle: runFooter.folioStyle,
+    };
+    const emitRunningSlot = (
+      role: "header" | "footer",
+      slot: "left" | "center" | "right",
+      versoTpl: string,
+      rectoTpl: string,
+      cfg: RunningConfig,
+      yPos: number,
+      fontIdx: number,
+      color: string,
+      tracking: number,
+    ) => {
+      if (!versoTpl && !rectoTpl) return;
+      const tpl = versoNow ? versoTpl : rectoTpl;
+      const val = renderRunningToken(tpl, {
+        ...runCtx,
+        folioStyle: cfg.folioStyle,
+        uppercase: cfg.uppercase,
+      });
+      const hasFolio =
+        versoTpl.includes("{folio") || rectoTpl.includes("{folio");
+      const sz = cfg.size || (role === "header" ? 7.4 : 9);
+      const tw = val ? width(val, fontIdx, sz, tracking) : 0;
+      const xPos =
+        slot === "left"
+          ? m
+          : slot === "right"
+            ? w - m - t.gutter - tw
+            : w / 2 - tw / 2;
+      if (val) {
+        text(
+          val,
+          xPos,
+          yPos,
+          sz,
+          fontIdx,
+          color,
+          hasFolio ? "folio" : "",
+          tracking,
+        );
+        const op = p.ops.at(-1);
+        if (op) {
+          op.runningRole = role;
+          op.runningSlot = slot;
+          op.runningTemplate = {
+            verso: versoTpl,
+            recto: rectoTpl,
+            uppercase: !!cfg.uppercase,
+            folioStyle: cfg.folioStyle,
+            m,
+            gutter: t.gutter || 0,
+            ctx: {
+              book: runCtx.book,
+              volume: runCtx.volume,
+              section: runCtx.section,
+              title: runCtx.title,
+              shortTitle: runCtx.shortTitle,
+              runningTitle: runCtx.runningTitle,
+              kind: runCtx.kind,
+            },
+          };
+        }
+      } else if (versoTpl || rectoTpl) {
+        // Reserve a template-bound placeholder op so volume.ts can populate on verso/recto flip.
+        p.ops.push({
+          type: "text",
+          text: "",
+          x: q(xPos),
+          y: q(yPos),
+          size: q(sz),
+          font: fontIdx,
+          color,
+          part: hasFolio ? "folio" : "",
+          tracking,
+          w: 0,
+          runningRole: role,
+          runningSlot: slot,
+          runningTemplate: {
+            verso: versoTpl,
+            recto: rectoTpl,
+            uppercase: !!cfg.uppercase,
+            folioStyle: cfg.folioStyle,
+            m,
+            gutter: t.gutter || 0,
+            ctx: {
+              book: runCtx.book,
+              volume: runCtx.volume,
+              section: runCtx.section,
+              title: runCtx.title,
+              shortTitle: runCtx.shortTitle,
+              runningTitle: runCtx.runningTitle,
+              kind: runCtx.kind,
+            },
+          },
+        });
+      }
+    };
+    if (!suppressHeader && runHeader.preset !== "none") {
+      const hFontLeft = runHeader.font ?? 1;
+      const hFontRight = runHeader.font ?? 0;
+      const hColorLeft = runHeader.color || t.accent;
+      const hColorRight = runHeader.color || t.ink;
+      const hTrackLeft = runHeader.tracking ?? (runHeader.uppercase ? 1.1 : 0.2);
+      const hTrackRight = runHeader.tracking ?? (runHeader.uppercase ? 0.7 : 0.1);
+      emitRunningSlot(
+        "header",
+        "left",
+        runHeader.versoLeft,
+        runHeader.rectoLeft,
+        runHeader,
+        29,
+        hFontLeft,
+        hColorLeft,
+        hTrackLeft,
+      );
+      emitRunningSlot(
+        "header",
+        "center",
+        runHeader.versoCenter,
+        runHeader.rectoCenter,
+        runHeader,
+        29,
+        hFontLeft,
+        hColorLeft,
+        runHeader.tracking ?? (runHeader.uppercase ? 0.9 : 0.2),
+      );
+      emitRunningSlot(
+        "header",
+        "right",
+        runHeader.versoRight,
+        runHeader.rectoRight,
+        runHeader,
+        29,
+        hFontRight,
+        hColorRight,
+        hTrackRight,
+      );
+      if (runHeader.rule)
+        box(m, 38, area, runHeader.ruleWidth ?? 0.55, runHeader.ruleColor || t.accent);
+    }
+    if (runFooter.preset !== "none") {
+      const fFont = runFooter.font ?? 0;
+      const fColor = runFooter.color || t.accent;
+      const fTrack = runFooter.tracking ?? 0;
+      if (runFooter.rule)
+        box(m, h - 34, area, runFooter.ruleWidth ?? 0.45, runFooter.ruleColor || t.accent);
+      emitRunningSlot(
+        "footer",
+        "left",
+        runFooter.versoLeft,
+        runFooter.rectoLeft,
+        runFooter,
+        h - 17,
+        fFont,
+        fColor,
+        fTrack,
+      );
+      emitRunningSlot(
+        "footer",
+        "center",
+        runFooter.versoCenter,
+        runFooter.rectoCenter,
+        runFooter,
+        h - 17,
+        fFont,
+        fColor,
+        fTrack,
+      );
+      emitRunningSlot(
+        "footer",
+        "right",
+        runFooter.versoRight,
+        runFooter.rectoRight,
+        runFooter,
+        h - 17,
+        fFont,
+        fColor,
+        fTrack,
+      );
+    }
     if (pages.length > 1 && t.repeatHeading) {
       text(t.shortTitle || d.title, left, y + 10, 10, 1, t.ink, "");
       y += 20;
@@ -524,9 +1166,10 @@ export function compose(d: any, s: any): Page[] {
       : 0;
   const columns = Math.max(1, Math.min(6, Math.floor(t.columns || 1))),
     channel = t.channel ?? 14;
-  const avail = (area - margin - channel * (columns - 1)) / columns;
-  if (avail < 48) throw Error("Column measure too narrow");
+  const rawAvail = (area - margin - channel * (columns - 1)) / columns;
+  const avail = Math.max(48, rawAvail);
   page();
+  if (rawAvail < 48) p!.issues.push("Column measure too narrow");
   const mountedSlots = new Set<string>();
   const collect = (layers: any[]) => {
     for (const a of layers) {
@@ -625,25 +1268,198 @@ export function compose(d: any, s: any): Page[] {
     if (side && lastImage) floatFrame = lastImage;
     if (!img && !mountedSlots.has("lead") && t.imageRequired)
       p!.issues.push("Missing lead art");
-    const label = d.kind.replace(/[-_]/g, " ").toUpperCase();
-    text(label, left + (floatLeft ? side : 0), y + 5, 8, 1, t.accent, "", 1.2);
-    y += 17;
-    const titleSize = t.titleSize || (d.structure === "flow" ? 34 : 25);
-    const displayHeading = d.heading || d.title;
-    for (const l of measure(displayHeading, avail - side, 1, titleSize)) {
-      ensure(titleSize + 6);
-      text(
-        l,
-        left + (floatLeft && y < floatEnd ? side : 0),
-        y + titleSize * 0.82,
-        titleSize,
-        1,
-        t.ink,
-        "title",
+    const sectionBreak = d.incoming ? t.sectionBreak || "heading" : "heading";
+    const chSpec: ChapterHeaderSpec | undefined = t.chapterHeader;
+    const headerStyle = t.headerStyle || "classic";
+    const titleOffset = Math.max(
+      0,
+      Math.min(h * 0.45, Number(t.titleOffsetY ?? chSpec?.offsetY ?? 0)),
+    );
+    if (titleOffset > 0 && !d.incoming) y += titleOffset;
+
+    if (d.incoming && sectionBreak === "none") {
+      // Seamless continuation: no divider or heading at all.
+    } else if (d.incoming && sectionBreak === "space") {
+      y += lead;
+    } else if (d.incoming && sectionBreak === "ornament") {
+      ensure(18);
+      const ruleW = Math.min(48, avail * 0.18);
+      box(left + (avail - ruleW) / 2, y + 6, ruleW, 0.75, t.accent);
+      y += 18;
+    } else if (d.incoming && sectionBreak === "compact") {
+      const subSize = Math.max(12, Math.min(18, Math.round(body * 1.28)));
+      const displayHeading = d.heading || d.title;
+      for (const l of measure(displayHeading, avail - side, 1, subSize)) {
+        ensure(subSize + 6);
+        text(
+          l,
+          left + (floatLeft && y < floatEnd ? side : 0),
+          y + subSize * 0.84,
+          subSize,
+          1,
+          t.ink,
+          "title",
+        );
+        y += subSize * 1.18;
+      }
+      y += 6;
+    } else if (chSpec ? chSpec.enabled !== false : headerStyle !== "none") {
+      const rawKind = d.kind.replace(/[-_]/g, " ");
+      const kindUppercase = chSpec?.kindUppercase ?? true;
+      const label = kindUppercase ? rawKind.toUpperCase() : rawKind;
+      const align =
+        t.titleAlign ||
+        chSpec?.titleAlign ||
+        (headerStyle === "centered" ? "center" : "left");
+      const showKind =
+        t.showKindLabel !== undefined
+          ? !!t.showKindLabel
+          : chSpec?.showKind !== undefined
+            ? !!chSpec.showKind
+            : !["minimal", "compact"].includes(headerStyle);
+      const kindPos =
+        chSpec?.kindPosition ||
+        (headerStyle === "editorial" ? "below" : "above");
+      const kindSize = chSpec?.kindSize || 8;
+      const kindFont = chSpec?.kindFont ?? 1;
+      const kindColor = chSpec?.kindColor || t.accent;
+      const kindTracking = chSpec?.kindTracking ?? 1.2;
+      const showTopRule =
+        chSpec?.topRule !== undefined
+          ? !!chSpec.topRule
+          : t.headerRule !== undefined
+            ? !!t.headerRule && headerStyle === "ruled"
+            : headerStyle === "ruled";
+      const showBottomRule =
+        chSpec?.bottomRule !== undefined
+          ? !!chSpec.bottomRule
+          : t.headerRule !== undefined
+            ? !!t.headerRule
+            : ["centered", "ruled", "editorial"].includes(headerStyle);
+      const ruleColor = chSpec?.ruleColor || t.accent;
+      const ruleThick = chSpec?.ruleThickness ?? 0.7;
+      const rulePct = Math.max(
+        10,
+        Math.min(
+          100,
+          chSpec?.ruleWidthPct ?? (headerStyle === "centered" ? 28 : 100),
+        ),
       );
-      y += titleSize * 1.14;
+      const titleFont = chSpec?.titleFont ?? 1;
+      const titleColor = chSpec?.titleColor || t.ink;
+      const titleSize =
+        t.titleSize ||
+        chSpec?.titleSize ||
+        (headerStyle === "compact"
+          ? 17
+          : headerStyle === "editorial"
+            ? 32
+            : d.structure === "flow"
+              ? 34
+              : 25);
+      const displayHeading = d.heading || d.title;
+      const lineSpan = avail - side;
+      const alignX = (tw: number, baseX: number) =>
+        align === "center"
+          ? baseX + Math.max(0, (lineSpan - tw) / 2)
+          : align === "right"
+            ? baseX + Math.max(0, lineSpan - tw)
+            : baseX;
+
+      const hasBanner = Boolean(chSpec?.bannerColor || chSpec?.bannerImage);
+      const bannerPad = hasBanner ? Math.max(4, chSpec?.bannerPadding ?? 12) : 0;
+      const headerStartIdx = p!.ops.length;
+      const headerStartY = y;
+      if (hasBanner) y += bannerPad;
+
+      if (showTopRule) {
+        const baseX = left + (floatLeft ? side : 0);
+        const rw = (lineSpan * rulePct) / 100;
+        box(alignX(rw, baseX), y, rw, ruleThick, ruleColor);
+        y += Math.max(7, ruleThick + 6);
+      }
+
+      const drawKind = () => {
+        if (!showKind || !label) return;
+        const baseX = left + (floatLeft ? side : 0);
+        const lw = width(label, kindFont, kindSize, kindTracking);
+        text(
+          label,
+          alignX(lw, baseX),
+          y + kindSize * 0.75,
+          kindSize,
+          kindFont,
+          kindColor,
+          "",
+          kindTracking,
+        );
+        y += Math.max(13, kindSize * 1.9);
+      };
+
+      if (kindPos !== "below") drawKind();
+
+      for (const l of measure(displayHeading, lineSpan - bannerPad * 2, titleFont, titleSize)) {
+        ensure(titleSize + 6);
+        const baseX = left + (floatLeft && y < floatEnd ? side : 0) + bannerPad;
+        const innerSpan = Math.max(24, lineSpan - bannerPad * 2);
+        const lw = width(l, titleFont, titleSize, 0);
+        const tx =
+          align === "center"
+            ? baseX + Math.max(0, (innerSpan - lw) / 2)
+            : align === "right"
+              ? baseX + Math.max(0, innerSpan - lw)
+              : baseX;
+        text(
+          l,
+          tx,
+          y + titleSize * 0.82,
+          titleSize,
+          titleFont,
+          titleColor,
+          "title",
+        );
+        y += titleSize * 1.14;
+      }
+
+      if (showBottomRule) {
+        const baseX = left + (floatLeft && y < floatEnd ? side : 0);
+        const rw = (lineSpan * rulePct) / 100;
+        y += 4;
+        box(alignX(rw, baseX), y, rw, ruleThick, ruleColor);
+        y += Math.max(7, ruleThick + 6);
+      }
+
+      if (chSpec?.ornament?.trim()) {
+        const orn = chSpec.ornament.trim();
+        const baseX = left + (floatLeft ? side : 0);
+        const ow = width(orn, 0, 11, 1.5);
+        text(orn, alignX(ow, baseX), y + 10, 11, 0, ruleColor, "", 1.5);
+        y += 16;
+      }
+
+      if (kindPos === "below") drawKind();
+
+      if (hasBanner) {
+        y += bannerPad;
+        const bx = left + (floatLeft ? side : 0);
+        const bh = Math.max(24, y - headerStartY);
+        const inserted: any[] = [];
+        if (chSpec?.bannerImage) {
+          const bImg = picture(chSpec.bannerImage, bx, headerStartY, lineSpan, bh, "background");
+          bImg.grade = { ...(bImg.grade || {}), opacity: chSpec.bannerOpacity ?? 0.35 };
+          inserted.push(p!.ops.pop());
+        }
+        if (chSpec?.bannerColor) {
+          box(bx, headerStartY, lineSpan, bh, chSpec.bannerColor);
+          const bBox = p!.ops.pop();
+          bBox.opacity = chSpec.bannerOpacity ?? 0.14;
+          inserted.push(bBox);
+        }
+        p!.ops.splice(headerStartIdx, 0, ...inserted);
+      }
+
+      y += chSpec?.spaceAfter ?? (headerStyle === "compact" ? 7 : 13);
     }
-    y += 13;
     // Prevent column 2 on page 1 from jumping back up over the opener image & heading.
     if (pages.length === 1) columnY = Math.max(columnY, y);
   }
@@ -961,12 +1777,15 @@ export function compose(d: any, s: any): Page[] {
   }
   const mounted = new Set<string>();
   const mountedNotes = new Map<string, any[]>();
+  const validPartIds = new Set<string>(d.parts.map((pt: any) => pt.id));
   function mount(children: any[]) {
     for (const child of children) {
-      if (child.sourcePart) {
-        if (mounted.has(child.sourcePart))
-          throw Error("Duplicate mounted passage " + child.sourcePart);
-        mounted.add(child.sourcePart);
+      if (child.sourcePart && validPartIds.has(child.sourcePart)) {
+        if (mounted.has(child.sourcePart)) {
+          p!.issues.push("Duplicate mounted passage · " + child.sourcePart);
+        } else {
+          mounted.add(child.sourcePart);
+        }
       }
       mount(child.children || []);
     }
@@ -1241,11 +2060,13 @@ export function compose(d: any, s: any): Page[] {
           continue;
         }
         let advanced = false;
+        const startBeforeLine = start;
         for (const region of slotsForLine) {
           if (start >= words.length) break;
           const segInset = region === slotsForLine[0] ? inset : 0;
           const max = region.w - (board ? 16 : 0) - segInset;
-          if (max < 24) continue;
+          if (max < 24 && (slotsForLine.length > 1 || bands.length > 0)) continue;
+          const effectiveMax = Math.max(24, max);
           let end = start,
             len = 0,
             pos = idx;
@@ -1254,12 +2075,13 @@ export function compose(d: any, s: any): Page[] {
           while (end < plannedStop) {
             const sp = end === start || wordJoins[end] ? 0 : length(" ", pos++, -1);
             const n = length(words[end], pos, end);
-            if (end > start && !wordJoins[end] && len + sp + n > max) break;
+            if (end > start && !wordJoins[end] && len + sp + n > effectiveMax) break;
             len += sp + n;
             pos += hasExplicitLetters
               ? graphemes(words[end++]).length
               : words[end++].length;
           }
+          if (end <= start) end = start + 1;
           if (
             region === slotsForLine[0] &&
             t.minLines >= 2 &&
@@ -1419,10 +2241,16 @@ export function compose(d: any, s: any): Page[] {
             o.column = column;
             o.readingOrder = p!.ops.indexOf(o);
           }
-          if (len > max + 1) p!.issues.push("Long line · " + part.id);
+          if (len > effectiveMax + 1) p!.issues.push("Long line · " + part.id);
           start = end;
         }
         if (advanced) continue;
+        // Safety guard: never spin endlessly if an exclusion blocked every slot on a line.
+        if (start === startBeforeLine) {
+          y += lh;
+          if (y > h - m - foot) advanceRegion();
+          continue;
+        }
         y += lh;
       }
     }
@@ -1596,23 +2424,30 @@ export function compose(d: any, s: any): Page[] {
     }
     if (a.asset) picture(a.asset, x, y, a.w, a.h, a.slot || containerId);
     else if (a.text) {
+      const bgFill = a.fill || a.paper;
+      if (bgFill && a.w && a.h) box(x, y, a.w, a.h, bgFill);
+      const padX = bgFill ? 6 : 0;
+      const padY = bgFill ? 4 : 0;
       const fs = a.size || 12,
         face = a.font || 0;
-      const lines = a.w ? measure(a.text, a.w, face, fs) : [a.text];
+      const textW = a.w ? Math.max(24, a.w - padX * 2) : 0;
+      const lines = textW ? measure(a.text, textW, face, fs) : [a.text];
+      const inkColor = a.textColor || (bgFill ? t.ink : a.color || t.ink);
       lines.forEach((line, i) =>
         text(
           line,
-          x,
-          y + fs + i * fs * (a.leading || 1.25),
+          x + padX,
+          y + padY + fs + i * fs * (a.leading || 1.25),
           fs,
           face,
-          a.color || t.ink,
+          inkColor,
           mountedPartId || containerId,
         ),
       );
-      if (a.h && lines.length * fs * (a.leading || 1.25) > a.h)
+      if (a.h && padY * 2 + lines.length * fs * (a.leading || 1.25) > a.h)
         p.issues.push("Overset layer · " + (containerId || mountedPartId));
-    } else if (a.color || !a.children) box(x, y, a.w, a.h, a.color || t.accent);
+    } else if (a.fill || a.color || !a.children)
+      box(x, y, a.w, a.h, a.fill || a.color || t.accent);
     for (const op of p.ops.slice(from))
       Object.assign(op, {
         transforms,
@@ -1665,13 +2500,19 @@ export function compose(d: any, s: any): Page[] {
     }
   }
   for (const a of t.layers || []) {
-    const target = a.anchor
+    const requestedIdx = (a.page || 0) - (d.offset || 0);
+    let target = a.anchor
       ? pages.find((pg) => pg.ops.some((o) => o.part === a.anchor))
-      : pages[(a.page || 0) - (d.offset || 0)];
+      : pages[requestedIdx];
     if (!target) {
       if (!d.continuation && !d.allNotes)
         pages[0].issues.push("Missing layer target · " + a.id);
-      continue;
+      if (a.sourcePart && pages.length) {
+        // Never allow a mounted passage to disappear silently when its layer's page shifts.
+        target = pages[Math.max(0, Math.min(pages.length - 1, requestedIdx))];
+      } else {
+        continue;
+      }
     }
     p = target;
     layer(a);
@@ -1828,22 +2669,28 @@ export function draw(ctx: any, a: any, img?: any) {
 function drawContent(ctx: any, a: any, img?: any) {
   ctx.fillStyle = a.color || "#ddd6c4";
   if (a.type === "text") {
+    const face = fonts[a.font] || fonts[0];
+    if (!face) return;
     if (a.run) {
-      ctx.beginPath();
-      outline(a, (cmd, values) => ctx[cmd](...values));
-      ctx.fill();
-      if (a.outline) {
-        ctx.lineWidth = a.outline;
-        ctx.strokeStyle = a.color;
-        ctx.stroke();
+      try {
+        ctx.beginPath();
+        outline(a, (cmd, values) => ctx[cmd](...values));
+        ctx.fill();
+        if (a.outline) {
+          ctx.lineWidth = a.outline;
+          ctx.strokeStyle = a.color;
+          ctx.stroke();
+        }
+        return;
+      } catch {
+        // Fall through to standard glyph path rendering so text never disappears.
       }
-      return;
     }
-    fonts[a.font]
+    face
       .getPath(a.text, a.x, a.y, a.size, {
         kerning: true,
         features: { liga: false, rlig: false },
-        letterSpacing: a.tracking / a.size,
+        letterSpacing: a.tracking / (a.size || 1),
       })
       .commands.forEach((c: any, i: number) => {
         if (!i) ctx.beginPath();
@@ -1861,8 +2708,21 @@ function drawContent(ctx: any, a: any, img?: any) {
         ctx.stroke();
       }
     }
-  } else if (a.type === "image" && img) {
-    const g = a.grade;
+  } else if (a.type === "image") {
+    if (!img) {
+      // Never cover text with a solid opaque rectangle when artwork is missing or loading.
+      if (a.slot === "background") return;
+      ctx.save();
+      ctx.fillStyle = "rgba(153, 72, 47, 0.05)";
+      ctx.fillRect(a.x, a.y, a.w, a.h);
+      ctx.strokeStyle = "rgba(153, 72, 47, 0.35)";
+      ctx.lineWidth = 0.75;
+      ctx.setLineDash([4, 3]);
+      ctx.strokeRect(a.x + 0.5, a.y + 0.5, Math.max(0, a.w - 1), Math.max(0, a.h - 1));
+      ctx.restore();
+      return;
+    }
+    const g = a.grade || {};
     ctx.save();
     if (a.contour?.length >= 3) {
       ctx.beginPath();
@@ -1938,37 +2798,74 @@ export async function paint(
   p: Page,
   load: any,
   scale = 1,
-  opts?: { bleed?: number; cropMarks?: boolean },
+  opts?: { bleed?: number; cropMarks?: boolean; signal?: AbortSignal },
 ) {
+  // Preload unique artwork on this page in parallel BEFORE clearing/resizing the canvas
+  // so aborts or missing images never leave the canvas blank or half-painted.
+  const assets = Array.from(
+    new Set<string>(p.ops.map((o) => o.asset).filter(Boolean)),
+  );
+  const loaded = new Map<string, any>();
+  let aborted = false;
+  if (assets.length) {
+    await Promise.all(
+      assets.map(async (k) => {
+        try {
+          const img = await load(k);
+          if (opts?.signal?.aborted) {
+            if (typeof img?.close === "function") img.close();
+            aborted = true;
+            return;
+          }
+          loaded.set(k, img);
+        } catch (e: any) {
+          if (e?.name === "AbortError") {
+            aborted = true;
+            return;
+          }
+          p.issues.push("Missing file " + k);
+        }
+      }),
+    );
+  }
+  if (aborted || opts?.signal?.aborted) {
+    for (const img of loaded.values()) {
+      if (typeof img?.close === "function") img.close();
+    }
+    return;
+  }
+
   const bleed = opts?.bleed || 0;
   const markPad = opts?.cropMarks ? 18 : 0;
   const pad = bleed + markPad;
-  c.width = Math.round((p.w + pad * 2) * scale);
-  c.height = Math.round((p.h + pad * 2) * scale);
+  const targetW = Math.round((p.w + pad * 2) * scale);
+  const targetH = Math.round((p.h + pad * 2) * scale);
+  if (c.width !== targetW || c.height !== targetH) {
+    c.width = targetW;
+    c.height = targetH;
+  }
   const ctx = c.getContext("2d");
-  ctx.scale(scale, scale);
+  ctx.setTransform(scale, 0, 0, scale, 0, 0);
   if (pad > 0) {
     ctx.fillStyle = "#e5e3dc";
     ctx.fillRect(0, 0, p.w + pad * 2, p.h + pad * 2);
     ctx.save();
     ctx.translate(pad, pad);
   }
-  for (const op of p.ops) {
-    let img;
-    if (op.asset)
-      try {
-        img = await load(op.asset);
-      } catch (e: any) {
-        if (e?.name === "AbortError") return;
-        p.issues.push("Missing file " + op.asset);
-      }
-    if (p.focus && op.owner && op.owner !== p.focus) {
-      ctx.save();
-      ctx.globalAlpha = 0.19;
-      draw(ctx, op, img);
-      ctx.restore();
-    } else draw(ctx, op, img);
-    img?.close?.();
+  try {
+    for (const op of p.ops) {
+      const img = op.asset ? loaded.get(op.asset) : undefined;
+      if (p.focus && op.owner && op.owner !== p.focus) {
+        ctx.save();
+        ctx.globalAlpha = 0.19;
+        draw(ctx, op, img);
+        ctx.restore();
+      } else draw(ctx, op, img);
+    }
+  } finally {
+    for (const img of loaded.values()) {
+      if (typeof img?.close === "function") img.close();
+    }
   }
   if (pad > 0) {
     if (bleed > 0) {

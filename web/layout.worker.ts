@@ -4,6 +4,7 @@ import { runLocalPreflight } from "./preflight";
 
 let book: any,
   compose = volumeComposer();
+const cachedFolios = new Map<string, number>();
 
 self.onmessage = ({ data }) => {
   try {
@@ -12,8 +13,51 @@ self.onmessage = ({ data }) => {
       compose = volumeComposer();
       return;
     }
-    if (data.book) book = data.book;
+    if (data.book) {
+      book = data.book;
+      cachedFolios.clear();
+    }
+    if (!book) return;
+
+    // Fast single-work path for 60 FPS live scrubbing (< 2ms instead of full 345-work book).
+    if (
+      data.fast &&
+      !data.context &&
+      !data.sandbox &&
+      data.id &&
+      book?.docs?.[data.id]
+    ) {
+      const startFolio = cachedFolios.get(data.id) || 1;
+      const doc = {
+        ...book.docs[data.id],
+        printVolume: data.vol,
+        bookTitle: book.title || data.s?.settings?.runningTitle || "",
+        structure: data.s?.design?.[data.id]?.structure ?? book.docs[data.id].structure,
+        volumeTitle: data.s?.volumes?.[data.vol] || book.volumes?.[data.vol],
+        firstFolio: startFolio,
+      };
+      const fastPages = composeDoc(doc, data.s).map((p, i) => ({
+        ...p,
+        folio: startFolio + i,
+        owners: { [data.id]: i },
+        focus: data.id,
+      }));
+      self.postMessage({
+        key: data.key,
+        fast: true,
+        pages: fastPages,
+      });
+      return;
+    }
+
     const { pages, toc } = compose(book, data.s, data.vol);
+    for (const p of pages) {
+      for (const id of Object.keys(p.owners || {})) {
+        if (!cachedFolios.has(id) || (p.folio ?? 0) < (cachedFolios.get(id) ?? Infinity)) {
+          if (typeof p.folio === "number") cachedFolios.set(id, p.folio);
+        }
+      }
+    }
     const local = pages
       .filter((p) => owns(p, data.id))
       .map((p) => isolate(p, data.id))

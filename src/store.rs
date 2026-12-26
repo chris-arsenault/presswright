@@ -814,7 +814,12 @@ pub async fn upload(
     ingest_asset(&app, &uid, &variant, &asset, mime, bytes.to_vec()).await
 }
 
-async fn serve_shared_yarn_asset(app: &Shared, k: &str) -> axum::response::Response {
+fn wants_json(q: &std::collections::HashMap<String, String>) -> bool {
+    q.get("json")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+async fn serve_shared_yarn_asset(app: &Shared, k: &str, as_json: bool) -> axum::response::Response {
     if !valid_name(k) {
         return StatusCode::BAD_REQUEST.into_response();
     }
@@ -823,12 +828,12 @@ async fn serve_shared_yarn_asset(app: &Shared, k: &str) -> axum::response::Respo
     };
     match presswright::yarnomancy::read_asset_db(yarn, k).await {
         Ok(Some((mime, Some(bytes), _))) => {
-            objects::serve_from(None, None, bytes, None, &mime).await
+            objects::serve_from(None, None, bytes, None, &mime, as_json).await
         }
         Ok(Some((mime, None, obj_key))) => {
             let client = app.s3.as_ref().map(|(c, _)| c);
             let bucket = app.yarn_bucket.as_deref();
-            objects::serve_from(client, bucket, vec![], Some(obj_key), &mime).await
+            objects::serve_from(client, bucket, vec![], Some(obj_key), &mime, as_json).await
         }
         _ => StatusCode::NOT_FOUND.into_response(),
     }
@@ -837,14 +842,17 @@ async fn serve_shared_yarn_asset(app: &Shared, k: &str) -> axum::response::Respo
 pub async fn yarn_asset(
     State(app): State<Shared>,
     Path(k): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> axum::response::Response {
-    serve_shared_yarn_asset(&app, &k).await
+    serve_shared_yarn_asset(&app, &k, wants_json(&q)).await
 }
 
 pub async fn asset(
     State(app): State<Shared>,
     Path((uid, variant, k)): Path<(String, String, String)>,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> axum::response::Response {
+    let as_json = wants_json(&q);
     let result = sqlx::query(
         "SELECT mime, bytes, object_key FROM pw_assets \
          WHERE publication = $1 AND asset = $2 AND (variant = $3 OR ($3 = 'proxy' AND variant = 'art')) \
@@ -860,16 +868,21 @@ pub async fn asset(
             let mime: String = r.get(0);
             let bytes: Vec<u8> = r.get(1);
             let object_key: Option<String> = r.get(2);
-            objects::serve(&app, bytes, object_key, &mime).await
+            objects::serve(&app, bytes, object_key, &mime, as_json).await
         }
         Ok(None) if matches!(variant.as_str(), "art" | "proxy") => {
-            serve_shared_yarn_asset(&app, &k).await
+            serve_shared_yarn_asset(&app, &k, as_json).await
         }
         _ => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
-pub async fn proof(State(app): State<Shared>, Path(k): Path<String>) -> axum::response::Response {
+pub async fn proof(
+    State(app): State<Shared>,
+    Path(k): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> axum::response::Response {
+    let as_json = wants_json(&q);
     let mime = if k.ends_with(".pdf") {
         "application/pdf"
     } else if k.ends_with(".tif") {
@@ -887,7 +900,7 @@ pub async fn proof(State(app): State<Shared>, Path(k): Path<String>) -> axum::re
         Ok(Some(r)) => {
             let bytes: Vec<u8> = r.get(0);
             let object_key: Option<String> = r.get(1);
-            objects::serve(&app, bytes, object_key, mime).await
+            objects::serve(&app, bytes, object_key, mime, as_json).await
         }
         _ => StatusCode::NOT_FOUND.into_response(),
     }

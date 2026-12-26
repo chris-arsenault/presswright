@@ -48,6 +48,7 @@ export function StoryboardView({
     mutateDraft,
     setArrangement,
     patchDoc,
+    patchSettings,
     setVol,
     syncFromServer,
     setToast,
@@ -725,13 +726,56 @@ export function StoryboardView({
 
       {groupedSections.map(([sectionName, sectionIds]) => {
         const closed = groupBySection && collapsedGroups.includes(`sb:${sectionName}`);
+        const firstDoc = book.docs?.[sectionIds[0]];
+        const secKey = firstDoc?.group_id || sectionName;
+        const secStyle = draft.settings?.sectionStyles?.[secKey] || {};
+        const isCombined = secStyle.start === "continuous";
         return (
           <div key={sectionName} className="sb-section">
             {groupBySection && (
-              <button className="group-head sb-group-head" onClick={() => toggleGroup(`sb:${sectionName}`)}>
-                <h4>{sectionName}</h4>
-                <small>{sectionIds.length} works</small>
-              </button>
+              <div className="group-head sb-group-head">
+                <button
+                  className="ghost-sm"
+                  style={{ flex: 1, justifyContent: "flex-start" }}
+                  onClick={() => toggleGroup(`sb:${sectionName}`)}
+                >
+                  <h4>{sectionName}</h4>
+                  <small style={{ marginLeft: 8 }}>{sectionIds.length} works</small>
+                </button>
+                {sectionIds.length > 1 && (
+                  <button
+                    type="button"
+                    className={isCombined ? "primary" : "outline"}
+                    title="Flow all works in this section continuously in print while keeping them separate in Yarnomancy"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (isCombined) {
+                        patchSettings(
+                          { sectionStyles: { [secKey]: { start: null, sectionBreak: null, separation: null } } },
+                          `Separate ${sectionName}`,
+                        );
+                        setToast(`Separated "${sectionName}" onto individual pages`);
+                      } else {
+                        patchSettings(
+                          {
+                            sectionStyles: {
+                              [secKey]: {
+                                start: "continuous",
+                                sectionBreak: "ornament",
+                                separation: 14,
+                              },
+                            },
+                          },
+                          `Combine ${sectionName}`,
+                        );
+                        setToast(`Combined "${sectionName}" continuously (Yarnomancy unchanged)`);
+                      }
+                    }}
+                  >
+                    {isCombined ? "Combined continuously ✓" : "Combine continuously"}
+                  </button>
+                )}
+              </div>
             )}
             {!closed && (
               <div className="sb-cards">

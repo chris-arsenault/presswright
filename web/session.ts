@@ -90,6 +90,28 @@ export async function request(path: string, init: RequestInit = {}) {
   return response;
 }
 
+// Fetches /media/* or /proofs/* cleanly in both local and S3-presigned prod modes.
+// Requests ?json=1 so the API returns { url } instead of a cross-origin 307 redirect,
+// keeping the real app Origin header on the direct S3 CORS request (never Origin: null).
+export async function fetchMedia(path: string, signal?: AbortSignal): Promise<Blob> {
+  const sep = path.includes("?") ? "&" : "?";
+  const res = await request(path + sep + "json=1", { signal });
+  if (!res.ok) throw Error(`Media unavailable (${res.status})`);
+  const ct = (res.headers.get("content-type") || "").toLowerCase();
+  if (ct.includes("application/json")) {
+    const data = await res.json();
+    if (!data?.url) throw Error("Missing presigned media URL");
+    const direct = await fetch(data.url, {
+      mode: "cors",
+      credentials: "omit",
+      signal,
+    });
+    if (!direct.ok) throw Error(`Asset fetch failed (${direct.status})`);
+    return direct.blob();
+  }
+  return res.blob();
+}
+
 export async function upload(
   path: string,
   init: { body: File; method: string; headers: Record<string, string> },

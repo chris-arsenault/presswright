@@ -17,7 +17,8 @@ import { MediaImg } from "./ArtDeck";
 import { SwatchPicker } from "./Scrubber";
 
 export function PublicationView() {
-  const { book, draft, patchSettings, setVol, setView, openDoc, setRail } = useStudio();
+  const { book, draft, patchSettings, setVol, setView, openTemplates, openDoc, setRail } =
+    useStudio();
   const [indexQuery, setIndexQuery] = useState("");
   const [aliasInput, setAliasInput] = useState("");
   const [canonicalInput, setCanonicalInput] = useState("");
@@ -234,6 +235,91 @@ export function PublicationView() {
             value={s.paper}
             onChange={(paper) => patchSettings({ paper }, "Edition paper")}
           />
+
+          <small className="section-head">Custom Edition Masters</small>
+          <div className="row">
+            <select
+              aria-label="Edition background"
+              value={draft.settings?.backgroundTemplate || ""}
+              onChange={(e) =>
+                patchSettings(
+                  { backgroundTemplate: e.target.value || null },
+                  "Set edition background",
+                )
+              }
+            >
+              <option value="">Background: None</option>
+              {Object.keys(draft.settings?.backgrounds || {}).map((name) => (
+                <option key={name} value={name}>
+                  {name}
+                </option>
+              ))}
+            </select>
+            <button className="outline" onClick={() => openTemplates("backgrounds")}>
+              Design Backgrounds
+            </button>
+          </div>
+          <div className="row">
+            <select
+              aria-label="Edition chapter header"
+              value={draft.settings?.chapterHeaderTemplate || ""}
+              onChange={(e) =>
+                patchSettings(
+                  { chapterHeaderTemplate: e.target.value || null },
+                  "Set edition chapter header",
+                )
+              }
+            >
+              <option value="">Chapter Header: Default</option>
+              {Object.keys(draft.settings?.chapterHeaders || {}).map((name) => (
+                <option key={name} value={name}>
+                  {name}
+                </option>
+              ))}
+            </select>
+            <button className="outline" onClick={() => openTemplates("chapterHeaders")}>
+              Design Headers
+            </button>
+          </div>
+          <div className="row">
+            <select
+              aria-label="Edition running header"
+              value={draft.settings?.runningHeaderTemplate || ""}
+              onChange={(e) =>
+                patchSettings(
+                  { runningHeaderTemplate: e.target.value || null },
+                  "Set edition running header",
+                )
+              }
+            >
+              <option value="">Running Header: Default</option>
+              {Object.keys(draft.settings?.runningHeaders || {}).map((name) => (
+                <option key={name} value={name}>
+                  {name}
+                </option>
+              ))}
+            </select>
+            <select
+              aria-label="Edition running footer"
+              value={draft.settings?.runningFooterTemplate || ""}
+              onChange={(e) =>
+                patchSettings(
+                  { runningFooterTemplate: e.target.value || null },
+                  "Set edition running footer",
+                )
+              }
+            >
+              <option value="">Running Footer: Default</option>
+              {Object.keys(draft.settings?.runningFooters || {}).map((name) => (
+                <option key={name} value={name}>
+                  {name}
+                </option>
+              ))}
+            </select>
+          </div>
+          <button className="primary" onClick={() => openTemplates("templates")}>
+            Open Templates &amp; Backgrounds Studio →
+          </button>
         </section>
 
         <section className="prod-card">

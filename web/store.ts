@@ -3,11 +3,13 @@ import { send } from "./api";
 
 export type ViewMode =
   | "Publication"
+  | "Templates"
   | "Proof"
   | "Storyboard"
   | "Pages"
   | "Compare"
   | "Production";
+export type TemplateStudioTab = "templates" | "backgrounds" | "chapterHeaders" | "running";
 export type RailTab = "Design" | "Art" | "Review" | "History";
 export type LeftTab = "Works" | "Outline" | "Notes" | "Assets";
 export type ProofMode = "Clean" | "Guides" | "Binding" | "Bleed" | "Grayscale" | "Reading";
@@ -117,9 +119,11 @@ export interface StudioStore {
   dirty: boolean;
   lastLabel: string;
   saving: boolean;
+  autosave: boolean;
   toast: string;
 
   view: ViewMode;
+  templateTab: TemplateStudioTab;
   rail: RailTab;
   leftTab: LeftTab;
   proofMode: ProofMode;
@@ -164,7 +168,10 @@ export interface StudioStore {
   init: (book: any, state: any) => void;
   syncFromServer: (state: any, book?: any) => void;
   setToast: (msg: string) => void;
+  toggleAutosave: () => void;
   setView: (view: ViewMode) => void;
+  setTemplateTab: (tab: TemplateStudioTab) => void;
+  openTemplates: (tab?: TemplateStudioTab) => void;
   setRail: (rail: RailTab) => void;
   setLeftTab: (tab: LeftTab) => void;
   setProofMode: (mode: ProofMode) => void;
@@ -210,7 +217,7 @@ export interface StudioStore {
   undoLocal: () => void;
   redoLocal: () => void;
   discard: () => void;
-  commit: (label?: string) => Promise<boolean>;
+  commit: (label?: string, silent?: boolean) => Promise<boolean>;
 }
 
 function restoreFromSandbox(s: StudioStore) {
@@ -240,9 +247,11 @@ export const useStudio = create<StudioStore>((set, get) => ({
   dirty: false,
   lastLabel: "",
   saving: false,
+  autosave: true,
   toast: "",
 
   view: "Proof",
+  templateTab: "templates",
   rail: "Design",
   leftTab: "Works",
   proofMode: "Clean",
@@ -344,7 +353,16 @@ export const useStudio = create<StudioStore>((set, get) => ({
   },
 
   setToast: (toast) => set({ toast }),
+  toggleAutosave: () => set((s) => ({ autosave: !s.autosave })),
   setView: (view) => set({ view, cropMode: false, pinDraft: null }),
+  setTemplateTab: (templateTab) => set({ templateTab }),
+  openTemplates: (tab) =>
+    set((s) => ({
+      view: "Templates",
+      templateTab: tab || s.templateTab,
+      cropMode: false,
+      pinDraft: null,
+    })),
   setRail: (rail) => set({ rail, rightOpen: true }),
   setLeftTab: (leftTab) => set({ leftTab, leftOpen: true }),
   setProofMode: (proofMode) => set({ proofMode }),
@@ -660,12 +678,14 @@ export const useStudio = create<StudioStore>((set, get) => ({
     });
   },
 
-  commit: async (label) => {
+  commit: async (label, silent = false) => {
     const s = get();
     if (s.sandbox) {
-      set({
-        toast: "Sandbox is active — click Apply to work or Discard sandbox before saving.",
-      });
+      if (!silent) {
+        set({
+          toast: "Sandbox is active — click Apply to work or Discard sandbox before saving.",
+        });
+      }
       return false;
     }
     if (!s.dirty || s.saving) return true;
@@ -674,6 +694,7 @@ export const useStudio = create<StudioStore>((set, get) => ({
       set({ dirty: false });
       return true;
     }
+    const savingSnapshot = structuredClone(s.draft);
     set({ saving: true });
     try {
       const op = s.branch ? "edit_alternative" : "apply_change_set";
@@ -689,19 +710,37 @@ export const useStudio = create<StudioStore>((set, get) => ({
         ...diff,
       });
       const fresh = await send("state", s.branch ? { alternative: s.branch } : {});
-      set({
-        committed: structuredClone(fresh),
-        draft: structuredClone(fresh),
-        dirty: false,
-        localUndo: [],
-        localRedo: [],
-        sandbox: false,
-        sandboxBaseline: null,
-        sandboxPreUndo: [],
-        sandboxPreRedo: [],
-        saving: false,
-        toast: `Saved · r${fresh.revision}`,
-      });
+      // If user kept editing locally while the debounced save was in flight, preserve their newer local edits!
+      const latest = get();
+      const editedDuringSave = !deepEqual(latest.draft, savingSnapshot);
+      if (editedDuringSave) {
+        const mergedDraft = structuredClone(latest.draft);
+        mergedDraft.revision = fresh.revision;
+        mergedDraft.undo = fresh.undo;
+        mergedDraft.redo = fresh.redo;
+        mergedDraft.history = fresh.history;
+        set({
+          committed: structuredClone(fresh),
+          draft: mergedDraft,
+          dirty: Object.keys(diffState(fresh, mergedDraft)).length > 0,
+          saving: false,
+          ...(silent ? {} : { toast: `Saved · r${fresh.revision}` }),
+        });
+      } else {
+        set({
+          committed: structuredClone(fresh),
+          draft: structuredClone(fresh),
+          dirty: false,
+          localUndo: [],
+          localRedo: [],
+          sandbox: false,
+          sandboxBaseline: null,
+          sandboxPreUndo: [],
+          sandboxPreRedo: [],
+          saving: false,
+          ...(silent ? {} : { toast: `Saved · r${fresh.revision}` }),
+        });
+      }
       return true;
     } catch (e: any) {
       set({ saving: false, toast: e.message || String(e) });

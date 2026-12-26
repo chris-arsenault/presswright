@@ -1,5 +1,13 @@
 import { locate } from "./bindings";
-import { compose, style, arrange, defaults, type Page, fonts } from "./engine";
+import {
+  compose,
+  style,
+  arrange,
+  defaults,
+  renderRunningToken,
+  type Page,
+  fonts,
+} from "./engine";
 
 // Physical order belongs to the edition. Cache unnumbered fragments, including
 // split boundaries, so moving a work only rebinds its furniture and folios.
@@ -20,6 +28,7 @@ export function volumeComposer() {
       s.orders[vol].map((id: string) => ({
         ...book.docs[id],
         printVolume: vol,
+        bookTitle: book.title || s.settings?.runningTitle || "",
         structure: s.design[id]?.structure ?? book.docs[id].structure,
         volumeTitle: s.volumes?.[vol] || book.volumes[vol],
       })),
@@ -168,6 +177,7 @@ export function volumeComposer() {
         t.paper,
         t.printPaper,
         t.background,
+        t.backgroundSpec,
         t.bleed,
       ]);
       const token = JSON.stringify([d.id, d.parts[0]?.id]);
@@ -175,7 +185,6 @@ export function volumeComposer() {
       const reserved = previous?.reserved || 0;
       const canJoin =
         t.start === "continuous" &&
-        (t.columns || 1) === 1 &&
         previous?.master === master &&
         cursor + t.size * t.leading * 2 < t.h - t.margin - reserved &&
         !["plate", "crossover"].includes(t.wrap) &&
@@ -243,31 +252,68 @@ export function volumeComposer() {
           index: n,
           folio,
           issues: [...local.issues],
-          ops: local.ops.map((o: any) => {
-            if (o.part === "folio")
-              return {
-                ...o,
-                text: String(folio),
-                x:
-                  local.w / 2 -
-                  fonts[o.font].getAdvanceWidth(String(folio), o.size) / 2,
-              };
-            if (
-              t.gutter &&
-              folio % 2 === 1 &&
-              o.x >= t.margin &&
-              o.x + o.w <= local.w - t.margin - t.gutter + 1
-            )
-              return {
-                ...o,
-                x: o.x + t.gutter,
-                transforms: o.transforms?.map((q: any) => ({
-                  ...q,
-                  x: q.x + t.gutter,
-                })),
-              };
-            return o;
-          }),
+          ops: local.ops
+            .map((o: any) => {
+              if (o.runningTemplate) {
+                const tpl = o.runningTemplate;
+                const isVerso = folio % 2 === 0;
+                const rawTpl = isVerso ? tpl.verso : tpl.recto;
+                const txt = renderRunningToken(rawTpl, {
+                  ...tpl.ctx,
+                  folio,
+                  folioStyle: tpl.folioStyle,
+                  uppercase: tpl.uppercase,
+                });
+                if (!txt) return null;
+                const face = fonts[o.font] || fonts[0];
+                const tw =
+                  face.getAdvanceWidth(txt, o.size) +
+                  (o.tracking || 0) * Array.from(txt).length;
+                const gutterShift = t.gutter && folio % 2 === 1 ? t.gutter : 0;
+                const mVal = tpl.m ?? t.margin;
+                const gVal = tpl.gutter ?? (t.gutter || 0);
+                const xPos =
+                  o.runningSlot === "left"
+                    ? mVal + gutterShift
+                    : o.runningSlot === "right"
+                      ? local.w - mVal - gVal + gutterShift - tw
+                      : local.w / 2 - tw / 2;
+                return {
+                  ...o,
+                  text: txt,
+                  w: Math.round(tw * 1000) / 1000,
+                  x: Math.round(xPos * 1000) / 1000,
+                };
+              }
+              if (o.part === "folio")
+                return {
+                  ...o,
+                  text: String(folio),
+                  x:
+                    local.w / 2 -
+                    (fonts[o.font] || fonts[0]).getAdvanceWidth(
+                      String(folio),
+                      o.size,
+                    ) /
+                      2,
+                };
+              if (
+                t.gutter &&
+                folio % 2 === 1 &&
+                o.x >= t.margin &&
+                o.x + o.w <= local.w - t.margin - t.gutter + 1
+              )
+                return {
+                  ...o,
+                  x: o.x + t.gutter,
+                  transforms: o.transforms?.map((q: any) => ({
+                    ...q,
+                    x: q.x + t.gutter,
+                  })),
+                };
+              return o;
+            })
+            .filter(Boolean),
         };
         if (
           t.geometryLock &&

@@ -38,12 +38,13 @@ pub async fn serve_from(
     bytes: Vec<u8>,
     object_key: Option<String>,
     mime: &str,
+    as_json: bool,
 ) -> axum::response::Response {
     if let Some(key) = object_key {
         let (Some(client), Some(bucket_name)) = (s3, bucket) else {
             return StatusCode::BAD_GATEWAY.into_response();
         };
-        let Ok(cfg) = expiry(120) else {
+        let Ok(cfg) = expiry(300) else {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };
         if let Ok(req) = client
@@ -54,6 +55,16 @@ pub async fn serve_from(
             .presigned(cfg)
             .await
         {
+            if as_json {
+                return (
+                    [("cache-control", "private, no-store")],
+                    axum::Json(serde_json::json!({
+                        "url": req.uri().to_string(),
+                        "mime": mime
+                    })),
+                )
+                    .into_response();
+            }
             return (
                 StatusCode::TEMPORARY_REDIRECT,
                 [
@@ -80,12 +91,13 @@ pub async fn serve(
     bytes: Vec<u8>,
     object_key: Option<String>,
     mime: &str,
+    as_json: bool,
 ) -> axum::response::Response {
     let (s3, bucket) = match &app.s3 {
         Some((c, b)) => (Some(c), Some(b.as_str())),
         None => (None, None),
     };
-    serve_from(s3, bucket, bytes, object_key, mime).await
+    serve_from(s3, bucket, bytes, object_key, mime, as_json).await
 }
 
 pub async fn presign_put(

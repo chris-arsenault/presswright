@@ -15,8 +15,7 @@ import {
 import { draw, style } from "../engine";
 import { computeEffectivePpi } from "../preflight";
 import { ContourEditor } from "../ContourEditor";
-import { loadBitmap, mediaUrl, send, uploadAsset } from "../api";
-import { config, request } from "../session";
+import { getCachedDimensions, loadBitmap, loadImage, loadMediaUrl, mediaUrl, send, uploadAsset } from "../api";
 import { useStudio } from "../store";
 import { Scrubber, Segmented } from "./Scrubber";
 
@@ -32,7 +31,7 @@ function FramedPreview({
   const ref = useRef<HTMLCanvasElement>(null);
   useEffect(() => {
     let live = true;
-    loadBitmap(asset)
+    loadImage(asset)
       .then((img) => {
         if (live && ref.current) {
           const c = ref.current;
@@ -40,7 +39,6 @@ function FramedPreview({
           ctx.clearRect(0, 0, c.width, c.height);
           draw(ctx, { type: "image", grade, x: 0, y: 0, w: c.width, h: c.height }, img);
         }
-        img.close();
       })
       .catch(() => {});
     return () => {
@@ -56,34 +54,33 @@ export function MediaImg({ src, alt = "", ...attrs }: any) {
   const ref = useRef<HTMLImageElement>(null);
   useEffect(() => {
     const el = ref.current;
-    if (!el) return;
+    if (!el || !src) return;
     el.style.visibility = "visible";
-    if (!config) return;
-    let objUrl = "";
     let closed = false;
+    const load = () => {
+      loadMediaUrl(src)
+        .then((objUrl) => {
+          if (!closed) {
+            el.src = objUrl;
+            el.style.visibility = "visible";
+          }
+        })
+        .catch(() => {
+          if (!closed) el.style.visibility = "hidden";
+        });
+    };
     const obs = new IntersectionObserver(([entry]) => {
       if (!entry.isIntersecting) return;
       obs.disconnect();
-      request(src)
-        .then((r) => {
-          if (!r.ok) throw Error();
-          return r.blob();
-        })
-        .then((b) => {
-          if (!closed) el.src = objUrl = URL.createObjectURL(b);
-        })
-        .catch(() => {
-          el.style.visibility = "hidden";
-        });
+      load();
     });
     obs.observe(el);
     return () => {
       closed = true;
       obs.disconnect();
-      if (objUrl) URL.revokeObjectURL(objUrl);
     };
   }, [src]);
-  return <img alt={alt} {...attrs} ref={ref} src={config ? undefined : src} />;
+  return <img alt={alt} {...attrs} ref={ref} />;
 }
 
 // Interactive SVG tone curve editor controlling grade.curve (samples in 0..1).
@@ -202,7 +199,7 @@ function LocalDodgeBurn({
 
   useEffect(() => {
     let live = true;
-    loadBitmap(asset)
+    loadImage(asset)
       .then((img) => {
         if (live && ref.current) {
           const c = ref.current;
@@ -210,7 +207,6 @@ function LocalDodgeBurn({
           ctx.clearRect(0, 0, c.width, c.height);
           draw(ctx, { type: "image", grade, x: 0, y: 0, w: c.width, h: c.height }, img);
         }
-        img.close();
       })
       .catch(() => {});
     return () => {
@@ -384,7 +380,7 @@ function SplitWipe({ asset, grade }: { asset: string; grade: any }) {
 
   useEffect(() => {
     let live = true;
-    loadBitmap(asset)
+    loadImage(asset)
       .then((img) => {
         if (live && ref.current) {
           const c = ref.current;
@@ -414,7 +410,6 @@ function SplitWipe({ asset, grade }: { asset: string; grade: any }) {
           ctx.lineTo(c.width * split, c.height);
           ctx.stroke();
         }
-        img.close();
       })
       .catch(() => {});
     return () => {
@@ -555,11 +550,6 @@ export function ArtDeck({
   }, [branch]);
 
   useEffect(() => {
-    if (!inspectedAsset) return;
-    void inspectAsset(inspectedAsset);
-  }, [inspectedAsset, inspectAsset]);
-
-  useEffect(() => {
     setRenditionInput(registeredRendition);
   }, [selectedSlot, activeAsset, registeredRendition]);
 
@@ -637,7 +627,9 @@ export function ArtDeck({
   }
 
   const inspected = inspectedAsset ? assetInfo[inspectedAsset] : undefined;
-  const proxyDims = inspectedAsset ? assetDimensions[inspectedAsset] : undefined;
+  const proxyDims = inspectedAsset
+    ? assetDimensions[inspectedAsset] || getCachedDimensions(inspectedAsset)
+    : undefined;
   const dims =
     inspected && inspected.width > 0 && inspected.height > 0
       ? { width: inspected.width, height: inspected.height }

@@ -822,3 +822,273 @@ for (const pg of facingPages) {
 console.log(
   "Pass-3 regressions passed: partRange audit, DP joinPrev+hyphenate, mountedNotes, spread parity, multi-volume Index destinations, plate-inline slot[0], multi-col pendingFacing overflow",
 );
+
+// 8. Continuous section combining (separate Yarnomancy works combined in print via sectionStyles)
+const eraPart1 = {
+  ...blocks,
+  id: "era-p1",
+  title: "Part 1 · The Thaw",
+  kind: "Era Narrative",
+  group: "Era Narrative · Thaw",
+  parts: [{ id: "ep1-a", body: "Opening chronicle passage from the first separate work." }],
+  notes: [],
+  slots: [],
+  art: [],
+};
+const eraPart2 = {
+  ...blocks,
+  id: "era-p2",
+  title: "Part 2 · The Thaw",
+  kind: "Era Narrative",
+  group: "Era Narrative · Thaw",
+  parts: [{ id: "ep2-a", body: "Second chronicle passage flowing seamlessly after part one." }],
+  notes: [],
+  slots: [],
+  art: [],
+};
+const combinedBook = {
+  title: "Chronicles",
+  volumes: ["Volume I"],
+  docs: { "era-p1": eraPart1, "era-p2": eraPart2 },
+};
+const combinedState = {
+  settings: {
+    sectionStyles: {
+      "Era Narrative · Thaw": {
+        start: "continuous",
+        sectionBreak: "ornament",
+        separation: 14,
+      },
+    },
+    runningHeader: {
+      preset: "book-and-chapter",
+      versoLeft: "{book}",
+      rectoRight: "{section} · {folioRoman}",
+      rule: true,
+      uppercase: true,
+    },
+    runningFooter: {
+      preset: "outer-folio",
+      versoLeft: "{folio}",
+      rectoRight: "{folio}",
+      rule: false,
+      folioStyle: "arabic",
+    },
+  },
+  templates: {},
+  design: {
+    "era-p1": { headerStyle: "centered", titleOffsetY: 24 },
+  },
+  orders: [["era-p1", "era-p2"]],
+  volumes: ["Volume I"],
+};
+const combinedOut = layout(combinedBook, combinedState, 0);
+assert.equal(
+  combinedOut.pages.length,
+  1,
+  `Combined section works should share 1 physical page, got ${combinedOut.pages.length}`,
+);
+assert.ok(
+  combinedOut.pages[0].owners?.["era-p1"] === 0 && combinedOut.pages[0].owners?.["era-p2"] === 0,
+  "Both separate Era Narrative works must be owners of the combined page",
+);
+assert.ok(
+  !combinedOut.pages[0].ops.some((o: any) => o.owner === "era-p2" && o.part === "title"),
+  "sectionBreak: ornament must suppress repetitive chapter header on joined part 2",
+);
+// Verify running header/footer token evaluation on recto folio 1
+const rectoHeader = combinedOut.pages[0].ops.find((o: any) => o.runningRole === "header");
+assert.ok(
+  rectoHeader && rectoHeader.text.includes("ERA NARRATIVE · THAW") && rectoHeader.text.includes("I"),
+  `Expected recto running header token interpolation, got ${JSON.stringify(rectoHeader)}`,
+);
+const rectoFooter = combinedOut.pages[0].ops.find((o: any) => o.runningRole === "footer");
+assert.ok(
+  rectoFooter && rectoFooter.text === "1" && rectoFooter.x > 400,
+  `Expected outer-folio recto footer on right edge, got ${JSON.stringify(rectoFooter)}`,
+);
+
+// 9. Container fill vs textColor & disappearing-text safety (narrow columns + out-of-range mounted layer)
+const safeDoc = {
+  ...blocks,
+  id: "safe-doc",
+  title: "Safety Check",
+  parts: [
+    { id: "sp-1", body: "Mounted passage that must never vanish even if layer page is out of range." },
+    { id: "sp-2", body: "Regular prose that must survive extreme column count without throwing." },
+  ],
+  notes: [],
+  slots: [],
+  art: [],
+};
+const safePages = compose(safeDoc, {
+  ...s,
+  settings: { w: 504, h: 684, margin: 49 },
+  design: {
+    "safe-doc": {
+      columns: 6,
+      channel: 30,
+      layers: [
+        {
+          id: "l-fill",
+          page: 99,
+          x: 60,
+          y: 220,
+          w: 180,
+          h: 60,
+          sourcePart: "sp-1",
+          fill: "#ede7d9",
+          textColor: "#253235",
+          size: 11,
+        },
+        {
+          id: "l-dup",
+          page: 0,
+          x: 60,
+          y: 300,
+          w: 180,
+          h: 60,
+          sourcePart: "sp-1",
+          size: 11,
+        },
+      ],
+    },
+  },
+});
+assert.ok(safePages.length >= 1, "Extreme columns & duplicate/out-of-range layers must not throw");
+const fillBox = safePages
+  .flatMap((pg) => pg.ops)
+  .find((o: any) => o.layer === "l-fill" && o.type === "box" && o.color === "#ede7d9");
+const fillText = safePages
+  .flatMap((pg) => pg.ops)
+  .find((o: any) => o.layer === "l-fill" && o.type === "text" && o.color === "#253235");
+assert.ok(fillBox && fillText, "Text container fill must render box background AND legible textColor");
+assert.ok(
+  safePages.flatMap((pg) => pg.ops).some((o: any) => o.part_id === "sp-2"),
+  "Prose must still render under narrow column measures",
+);
+console.log(
+  "Production polish regressions passed: continuous section combining, chapter/running header+footer templates, fill vs textColor, narrow-column & orphan-layer safety",
+);
+
+// 10. Custom Templates, Custom Backgrounds (gradient + wash + double border), Custom Chapter Header & Running Header/Footer via section master cascade
+const customMasterBook = {
+  title: "The Ice Remembers",
+  volumes: ["Volume I"],
+  docs: {
+    "cm-1": {
+      ...blocks,
+      id: "cm-1",
+      title: "Part One",
+      kind: "Era Narrative",
+      group: "Era Narrative · Thaw",
+      parts: [{ id: "cm-p1", body: "Custom master page prose rendered over gradient background and double border." }],
+      notes: [],
+      slots: [],
+      art: [],
+    },
+  },
+};
+const customMasterState = {
+  settings: {
+    backgrounds: {
+      "Frost Parchment": {
+        mode: "gradient",
+        color: "#eef3f7",
+        gradientTo: "#d7e2ec",
+        wash: "#ffffff",
+        washOpacity: 0.3,
+        border: "double",
+        borderColor: "#335577",
+        borderWidth: 1,
+        borderInset: 20,
+        print: true,
+      },
+    },
+    chapterHeaders: {
+      "Ice Banner": {
+        enabled: true,
+        showKind: true,
+        kindPosition: "above",
+        titleAlign: "center",
+        titleColor: "#1a2b3c",
+        topRule: true,
+        bottomRule: true,
+        ruleColor: "#335577",
+        ornament: "✦",
+        bannerColor: "#dbe7f0",
+        bannerOpacity: 0.4,
+      },
+    },
+    runningHeaders: {
+      "Chronicle Head": {
+        preset: "custom",
+        versoLeft: "{book}",
+        rectoRight: "{section} · {folioRoman}",
+        rule: true,
+        ruleColor: "#335577",
+        color: "#1a2b3c",
+        size: 8,
+        uppercase: true,
+      },
+    },
+    runningFooters: {
+      "Outer Roman": {
+        preset: "custom",
+        versoLeft: "{folioRoman}",
+        rectoRight: "{folioRoman}",
+        rule: false,
+        folioStyle: "roman",
+        size: 9,
+        color: "#335577",
+      },
+    },
+    sectionStyles: {
+      "Era Narrative · Thaw": {
+        template: "Thaw Master",
+      },
+    },
+  },
+  templates: {
+    "Thaw Master": {
+      backgroundTemplate: "Frost Parchment",
+      chapterHeaderTemplate: "Ice Banner",
+      runningHeaderTemplate: "Chronicle Head",
+      runningFooterTemplate: "Outer Roman",
+    },
+  },
+  design: {},
+  orders: [["cm-1"]],
+  volumes: ["Volume I"],
+};
+const customOut = layout(customMasterBook, customMasterState, 0);
+const cmOps = customOut.pages[0].ops;
+assert.ok(
+  cmOps.some((o: any) => o.type === "box" && o.color === "#eef3f7" && o.gradient === "#d7e2ec" && !o.proofOnly),
+  "Custom gradient background from section master template must emit printed gradient box",
+);
+assert.ok(
+  cmOps.some((o: any) => o.type === "box" && o.color === "#ffffff" && Math.abs((o.opacity ?? 0) - 0.3) < 0.01),
+  "Custom background readability wash overlay must be emitted",
+);
+assert.ok(
+  cmOps.filter((o: any) => o.type === "box" && o.color === "#335577" && o.furniture).length >= 8,
+  "Double page border must emit outer and inner border rules (8 segments)",
+);
+assert.ok(
+  cmOps.some((o: any) => o.type === "box" && o.color === "#dbe7f0"),
+  "Custom chapter header banner must emit tinted banner box",
+);
+assert.ok(
+  cmOps.some((o: any) => o.type === "text" && o.text === "✦"),
+  "Custom chapter header ornament must render",
+);
+assert.ok(
+  cmOps.some((o: any) => o.runningRole === "header" && o.color === "#1a2b3c" && o.text.includes("ERA NARRATIVE · THAW")),
+  "Custom running header template must render with custom color and tokens",
+);
+assert.ok(
+  cmOps.some((o: any) => o.runningRole === "footer" && o.text === "I" && o.color === "#335577"),
+  "Custom running footer template must render Roman folio with custom color",
+);
+console.log("Custom Templates, Backgrounds, Chapter Headers & Running Headers/Footers cascade passed");

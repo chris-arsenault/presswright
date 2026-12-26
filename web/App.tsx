@@ -16,6 +16,7 @@ import {
   History,
   Images,
   Layers,
+  LayoutTemplate,
   Library,
   ListTree,
   LogOut,
@@ -41,7 +42,7 @@ import { init, names, style } from "./engine";
 import { spread } from "./volume";
 import { computeEffectivePpi, type DiagnosticItem } from "./preflight";
 import { api, getPublicationId, mediaUrl, send } from "./api";
-import { config, connect, request, signIn, signOut } from "./session";
+import { config, connect, fetchMedia, signIn, signOut } from "./session";
 import { useStudio, type LeftTab, type ProofMode, type RailTab, type ViewMode } from "./store";
 import { SpreadLeaf } from "./studio/CanvasStage";
 import { ArtDeck, MediaImg } from "./studio/ArtDeck";
@@ -50,6 +51,7 @@ import { StoryboardView } from "./studio/StoryboardView";
 import { HistoryPanel, ReviewPanel } from "./studio/ReviewHistory";
 import { LibraryView, ProductionView } from "./studio/ProductionLibrary";
 import { FocusJumpModal, PublicationView } from "./studio/PublicationView";
+import { TemplatesStudio } from "./studio/TemplatesStudio";
 import { SyncDrawer } from "./studio/SyncDrawer";
 import { Scrubber, Segmented } from "./studio/Scrubber";
 
@@ -71,7 +73,11 @@ async function loadStudioFonts(book: any, state: any): Promise<string[]> {
   ];
   const bytes = await Promise.all(
     fontUrls.map(async (u) => {
-      const res = await (u.startsWith("/media/") ? request(u) : fetch(u));
+      if (u.startsWith("/media/")) {
+        const blob = await fetchMedia(u);
+        return blob.arrayBuffer();
+      }
+      const res = await fetch(u);
       if (!res.ok) throw Error(`Missing font ${u}`);
       return res.arrayBuffer();
     }),
@@ -98,6 +104,7 @@ function StudioApp() {
     branch,
     dirty,
     saving,
+    autosave,
     toast,
     localUndo,
     localRedo,
@@ -125,6 +132,7 @@ function StudioApp() {
     assetDimensions,
     savedView,
     setToast,
+    toggleAutosave,
     setView,
     setRail,
     setLeftTab,
@@ -212,7 +220,7 @@ function StudioApp() {
     };
   }, [book, draft, fontReloadTick, draftFontsCount, customFontsKey, setToast]);
 
-  // Fetch uploaded asset inventory whenever the Assets tab is active.
+  // Fetch uploaded asset inventory once when the Assets tab opens or a new font/asset is uploaded.
   useEffect(() => {
     if (leftTab !== "Assets" || !book) return;
     let cancelled = false;
@@ -230,7 +238,16 @@ function StudioApp() {
     return () => {
       cancelled = true;
     };
-  }, [leftTab, book, fontReloadTick, draft?.revision, setToast]);
+  }, [leftTab, book, fontReloadTick, setToast]);
+
+  // Debounced local-first autosave: coalesce rapid scrubbing/edits into 1 atomic save.
+  useEffect(() => {
+    if (!autosave || !dirty || saving || sandbox) return;
+    const timer = window.setTimeout(() => {
+      void commit(undefined, true);
+    }, 2500);
+    return () => window.clearTimeout(timer);
+  }, [autosave, dirty, saving, sandbox, draft, commit]);
 
   // Build ephemeral audition overlay without mutating draft or touching DB.
   const composedState = useMemo(() => {
@@ -249,18 +266,30 @@ function StudioApp() {
     };
   }, [draft, auditionAsset, selectedSlot, docId]);
 
-  // Recompose locally in Web Worker on every draft change — zero network traffic.
+  const dimensionsRef = useRef(assetDimensions);
+  dimensionsRef.current = assetDimensions;
+  const fullTimerRef = useRef<number | null>(null);
+  const rafRef = useRef<number | null>(null);
+
+  // Register worker message handler once so fast (<2ms) and full-book passes coexist cleanly.
   useEffect(() => {
-    if (!book || !composedState || !docId) return;
-    const key = ++seqRef.current;
-    setComposing(true);
-    const onMessage = ({ data }: MessageEvent) => {
-      if (data.key !== key) return;
-      setComposing(false);
+    worker.onmessage = ({ data }: MessageEvent) => {
       if (data.error) {
-        setToast(data.error);
+        if (data.key === seqRef.current) {
+          setComposing(false);
+          setToast(data.error);
+        }
         return;
       }
+      if (data.fast) {
+        if (data.key === seqRef.current) {
+          setPages(data.pages || []);
+          setComposing(false);
+        }
+        return;
+      }
+      if (data.key < seqRef.current) return;
+      setComposing(false);
       setPages(data.pages || []);
       setPhysical(data.physical || []);
       setTiles(data.tiles || []);
@@ -269,39 +298,77 @@ function StudioApp() {
       setSandboxFit(data.sandboxFit || null);
       setTotalPages(data.total || 0);
     };
-    worker.onmessage = onMessage;
-    const msg: any = {
-      key,
-      s: composedState,
-      vol,
-      id: docId,
-      context,
-      sandbox,
-      includeFacing: !single,
-      tiles: view === "Pages",
-      offset: tileOffset,
-      limit: 48,
-      dimensions: assetDimensions,
-    };
-    if (sentBookRef.current !== book) {
-      msg.book = book;
-      sentBookRef.current = book;
+  }, [setToast]);
+
+  const dispatchWorker = useCallback(
+    (fast: boolean) => {
+      if (!book || !composedState || !docId) return;
+      const key = ++seqRef.current;
+      if (!fast) setComposing(true);
+      const msg: any = {
+        key,
+        fast,
+        s: composedState,
+        vol,
+        id: docId,
+        context,
+        sandbox,
+        includeFacing: !single,
+        tiles: view === "Pages",
+        offset: tileOffset,
+        limit: 48,
+        dimensions: dimensionsRef.current,
+      };
+      if (sentBookRef.current !== book) {
+        msg.book = book;
+        sentBookRef.current = book;
+      }
+      worker.postMessage(msg);
+    },
+    [book, composedState, vol, docId, context, sandbox, single, view, tileOffset],
+  );
+
+  // Two-tier local composition:
+  // 1) Immediate rAF-coalesced single-work pass (<2ms) in Proof mode for 60 FPS scrubbing.
+  // 2) Debounced full-book pass for exact folios, cross-volume inventory, and preflight diagnostics.
+  useEffect(() => {
+    if (!book || !composedState || !docId) return;
+    if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+    if (fullTimerRef.current !== null) window.clearTimeout(fullTimerRef.current);
+
+    const canFast = !context && !sandbox && view === "Proof" && sentBookRef.current === book;
+    if (canFast) {
+      rafRef.current = requestAnimationFrame(() => {
+        rafRef.current = null;
+        dispatchWorker(true);
+      });
+      fullTimerRef.current = window.setTimeout(() => {
+        fullTimerRef.current = null;
+        dispatchWorker(false);
+      }, 320);
+    } else {
+      rafRef.current = requestAnimationFrame(() => {
+        rafRef.current = null;
+        dispatchWorker(false);
+      });
     }
-    worker.postMessage(msg);
-  }, [
-    book,
-    composedState,
-    vol,
-    docId,
-    context,
-    sandbox,
-    single,
-    view,
-    tileOffset,
-    assetDimensions,
-    fontsReadyTick,
-    setToast,
-  ]);
+    return () => {
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+      if (fullTimerRef.current !== null) window.clearTimeout(fullTimerRef.current);
+    };
+  }, [book, composedState, vol, docId, context, sandbox, single, view, tileOffset, fontsReadyTick, dispatchWorker]);
+
+  // Refresh preflight PPI diagnostics lazily ONLY when newly decoded image dimensions arrive.
+  const lastDimsRef = useRef(assetDimensions);
+  useEffect(() => {
+    if (lastDimsRef.current === assetDimensions) return;
+    lastDimsRef.current = assetDimensions;
+    if (!book || !composedState || !docId) return;
+    const timer = window.setTimeout(() => {
+      dispatchWorker(false);
+    }, 600);
+    return () => window.clearTimeout(timer);
+  }, [assetDimensions, book, composedState, docId, dispatchWorker]);
 
   // Reset contact sheet offset when switching volume.
   useEffect(() => {
@@ -659,6 +726,7 @@ function StudioApp() {
           {(
             [
               ["Publication", <Library key="pub" />],
+              ["Templates", <LayoutTemplate key="tpl" />],
               ["Proof", <BookOpen key="p" />],
               ["Storyboard", <Layers key="s" />],
               ["Pages", <FileText key="g" />],
@@ -708,6 +776,17 @@ function StudioApp() {
           >
             <Redo2 />
           </button>
+          <button
+            className={autosave ? "active" : "outline"}
+            title={
+              autosave
+                ? "Autosave on (saves locally and debounces 2.5s before committing)"
+                : "Autosave off (manual Save only)"
+            }
+            onClick={toggleAutosave}
+          >
+            Auto
+          </button>
           {dirty ? (
             <>
               <button className="outline" disabled={saving} onClick={discard} title="Discard local edits">
@@ -731,7 +810,7 @@ function StudioApp() {
       </header>
 
       <main>
-        {leftOpen && view !== "Publication" && (
+        {leftOpen && view !== "Publication" && view !== "Templates" && (
           <aside className="left">
             <div className="left-tabs">
               {(
@@ -1009,6 +1088,7 @@ function StudioApp() {
           )}
 
           {view === "Publication" && <PublicationView />}
+          {view === "Templates" && <TemplatesStudio />}
 
           {view === "Proof" && (
             <>
@@ -1199,7 +1279,7 @@ function StudioApp() {
           )}
         </section>
 
-        {rightOpen && view !== "Production" && view !== "Publication" && (
+        {rightOpen && view !== "Production" && view !== "Publication" && view !== "Templates" && (
           <aside className="right">
             <div className="tabs">
               {(
