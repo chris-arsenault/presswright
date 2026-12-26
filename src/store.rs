@@ -120,6 +120,53 @@ pub async fn connect_yarn(lambda: bool) -> Result<Option<PgPool>> {
     Ok(Some(pool))
 }
 
+pub async fn delete_publication(pool: &PgPool, uid: &str) -> Result<(String, Vec<String>), String> {
+    let mut tx = pool.begin().await.map_err(err)?;
+    let title: String = query_scalar("SELECT title FROM pw_publications WHERE id = $1 FOR UPDATE")
+        .bind(uid)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(err)?
+        .ok_or("Unknown publication")?;
+
+    let prefix = format!("presswright/{uid}/");
+    let proof_keys: Vec<Option<String>> =
+        query_scalar("SELECT object_key FROM pw_proofs WHERE publication = $1")
+            .bind(uid)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(err)?;
+    let asset_keys: Vec<Option<String>> =
+        query_scalar("SELECT object_key FROM pw_assets WHERE publication = $1")
+            .bind(uid)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(err)?;
+
+    for sql in [
+        "DELETE FROM pw_jobs WHERE publication = $1",
+        "DELETE FROM pw_proofs WHERE publication = $1",
+        "DELETE FROM pw_revisions WHERE publication = $1",
+        "DELETE FROM pw_assets WHERE publication = $1",
+        "DELETE FROM pw_sources WHERE publication = $1",
+        "DELETE FROM pw_threads WHERE publication = $1",
+        "DELETE FROM pw_receipts WHERE publication = $1",
+        "DELETE FROM pw_publications WHERE id = $1",
+    ] {
+        query(sql).bind(uid).execute(&mut *tx).await.map_err(err)?;
+    }
+    tx.commit().await.map_err(err)?;
+
+    let mut seen = HashSet::new();
+    let keys: Vec<String> = proof_keys
+        .into_iter()
+        .chain(asset_keys)
+        .flatten()
+        .filter(|k| k.starts_with(&prefix) && seen.insert(k.clone()))
+        .collect();
+    Ok((title, keys))
+}
+
 pub async fn find_publication_by_edition(
     pool: &PgPool,
     edition_id: &str,

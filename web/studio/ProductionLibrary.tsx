@@ -12,6 +12,7 @@ import {
   Play,
   RefreshCw,
   ShieldCheck,
+  Trash2,
 } from "lucide-react";
 import { api, downloadFile, send, yarnMediaUrl } from "../api";
 import { useStudio } from "../store";
@@ -548,28 +549,43 @@ export function LibraryView() {
   const [query, setQuery] = useState("");
   const [ready, setReady] = useState(false);
   const [busyId, setBusyId] = useState("");
+  const [confirmDelete, setConfirmDelete] = useState("");
   const [error, setError] = useState("");
 
+  const refreshLibrary = () =>
+    Promise.all([
+      api("studio"),
+      api("list_yarnomancy_editions").catch(() => ({ connected: false, manuscripts: [] })),
+    ])
+      .then(([pubRes, yarnRes]) => {
+        setItems(pubRes.publications || []);
+        setYarn({
+          connected: Boolean(yarnRes?.connected),
+          manuscripts: yarnRes?.manuscripts || [],
+        });
+        setReady(true);
+      })
+      .catch((e) => setError(e.message));
+
   useEffect(() => {
-    const load = () => {
-      Promise.all([
-        api("studio"),
-        api("list_yarnomancy_editions").catch(() => ({ connected: false, manuscripts: [] })),
-      ])
-        .then(([pubRes, yarnRes]) => {
-          setItems(pubRes.publications || []);
-          setYarn({
-            connected: Boolean(yarnRes?.connected),
-            manuscripts: yarnRes?.manuscripts || [],
-          });
-          setReady(true);
-        })
-        .catch((e) => setError(e.message));
-    };
-    load();
-    const t = setInterval(load, 10000);
+    refreshLibrary();
+    const t = setInterval(refreshLibrary, 10000);
     return () => clearInterval(t);
   }, []);
+
+  async function removePublication(pubId: string) {
+    setBusyId(`del:${pubId}`);
+    setError("");
+    try {
+      await api("delete_publication", { publication: pubId });
+      setConfirmDelete("");
+      await refreshLibrary();
+    } catch (e: any) {
+      setError(e.message);
+    } finally {
+      setBusyId("");
+    }
+  }
 
   async function create(payload: any, key = "pkg") {
     setBusyId(key);
@@ -614,17 +630,47 @@ export function LibraryView() {
         <small>Publishing studio</small>
         <h1>Publications</h1>
         {items.map((row) => (
-          <a className="volumeCard" key={row.publication} href={`?publication=${row.publication}`}>
-            <BookOpen />
-            <div>
-              <b>{row.title}</b>
-              <p>
-                {row.volumeCount} {row.volumeCount === 1 ? "volume" : "volumes"} · r{row.revision} ·{" "}
-                {row.open} open · {row.ready || 0} ready
-              </p>
-            </div>
-            <ChevronRight />
-          </a>
+          <div className="pub-row" key={row.publication}>
+            <a className="volumeCard" href={`?publication=${row.publication}`}>
+              <BookOpen />
+              <div>
+                <b>{row.title}</b>
+                <p>
+                  {row.volumeCount} {row.volumeCount === 1 ? "volume" : "volumes"} · r{row.revision} ·{" "}
+                  {row.open} open · {row.ready || 0} ready
+                </p>
+              </div>
+              <ChevronRight />
+            </a>
+            {confirmDelete === row.publication ? (
+              <div className="pub-del-confirm" role="group" aria-label={`Confirm delete ${row.title}`}>
+                <button
+                  className="danger-sm"
+                  disabled={busy}
+                  onClick={() => removePublication(row.publication)}
+                >
+                  {busyId === `del:${row.publication}` ? "Deleting…" : "Delete"}
+                </button>
+                <button
+                  className="ghost-sm"
+                  disabled={busy}
+                  onClick={() => setConfirmDelete("")}
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <button
+                className="ghost-sm pub-del-btn"
+                disabled={busy}
+                title={`Delete "${row.title}" from Presswright (Yarnomancy source is untouched)`}
+                aria-label={`Delete ${row.title}`}
+                onClick={() => setConfirmDelete(row.publication)}
+              >
+                <Trash2 />
+              </button>
+            )}
+          </div>
         ))}
         {ready && !items.length && (
           <div className="blank">

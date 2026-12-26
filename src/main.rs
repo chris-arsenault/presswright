@@ -1117,6 +1117,18 @@ async fn run_list_assets(app: &Shared, uid: &str) -> Res {
 }
 
 async fn try_quick_pub_op(app: &Shared, uid: &str, op: &str, a: &V) -> Result<Option<V>, String> {
+    if op == "delete_publication" {
+        let (title, keys) = store::delete_publication(&app.pool, uid).await?;
+        let removed_objects = keys.len();
+        for k in keys {
+            objects::delete_temp(app, &k).await;
+        }
+        return Ok(Some(json!({
+            "deleted": uid,
+            "title": title,
+            "removedObjects": removed_objects
+        })));
+    }
     if op == "inspect_output" {
         let _ = key(a, "job")?;
         return Ok(Some(

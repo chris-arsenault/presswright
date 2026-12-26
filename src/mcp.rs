@@ -97,6 +97,12 @@ pub fn catalog() -> V {
             &["package", "edition", "openExisting"]
         ),
         tool(
+            "delete_publication",
+            "Permanently delete a Presswright publication and its Presswright-owned proofs, jobs, and uploads. Does not modify Yarnomancy's manuscript or shared artwork.",
+            &["publication"],
+            &[]
+        ),
+        tool(
             "read_edition",
             "Read active orders, templates, overrides, review threads and production settings.",
             &["publication"],

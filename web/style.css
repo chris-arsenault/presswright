@@ -2001,3 +2001,41 @@ a.brand {
   font-size: 12px;
   margin: 4px 0 0;
 }
+.pub-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.pub-row .volumeCard {
+  flex: 1;
+  min-width: 0;
+}
+.pub-del-btn {
+  flex: 0 0 auto;
+  color: var(--mute);
+  padding: 6px;
+}
+.pub-del-btn:hover:not(:disabled) {
+  color: #b42318;
+  background: #fdecec;
+}
+.pub-del-confirm {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+.danger-sm {
+  border: 1px solid #d92d20;
+  background: #d92d20;
+  color: #fff;
+  border-radius: 6px;
+  padding: 5px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.danger-sm:hover:not(:disabled) {
+  background: #b42318;
+  border-color: #b42318;
+}
